@@ -1,3 +1,17 @@
+My responsibility in the FinTel project was to develop the Silver News pipeline, which transforms raw financial news from the Bronze layer into clean, structured and sentiment-enriched data.
 
-I will be sharing a zip file with a UI made using basic HTML, css and js. so your work is to transform the same using react, also regarding the UI and styles you can use your creativity but think in perspective of a business application.
-I will share the API along with these so you should use them in the application.
+First, I implemented **incremental ingestion** using file-level checkpointing. I used PyArrow to read Parquet files and converted them into PySpark DataFrames.
+
+For **exact deduplication**, I used article-level checkpointing and PySpark's `row_number()` Window function to remove duplicate article IDs and retain the latest records.
+
+For **data validation and cleaning**, I implemented rule-based quality checks and regex-based text preprocessing using `regexp_replace()` to remove HTML tags, handle null values and normalize whitespace.
+
+For **ticker extraction**, I used a rule-based approach with JSON-based company alias mapping and regular expressions. I used `rlike()` for pattern matching and `explode()` to generate individual article-ticker records.
+
+For **semantic deduplication**, I used the `all-MiniLM-L6-v2` Sentence Transformer model to generate 384-dimensional embeddings and cosine similarity to identify semantically similar news. I optimized comparisons using common ticker filtering, a 24-hour ingestion window and LRU caching.
+
+For **sentiment analysis**, I used the pretrained `ProsusAI/finbert` model with batch inference. I applied Softmax to convert logits into probabilities and classified news as positive, negative or neutral. I also calculated the sentiment score by subtracting the negative probability from the positive probability.
+
+Finally, I incorporated **safe output writing and checkpoint management** to support reliable data persistence, incremental processing and failure recovery.
+
+The processed Silver data is then made available for downstream Gold-layer aggregation and dashboard visualization.
