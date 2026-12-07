@@ -1,86 +1,30 @@
-=== STARTING SILVER PIPELINE ===
-Source: fintel.bronze.live_news
-Destination: fintel.silver.live_news
-Exact deduplication: ENABLED
-Semantic deduplication: ENABLED
-SILVER STREAMING FAILED
-StreamingPythonRunnerInitializationException
-[STREAMING_PYTHON_RUNNER_INITIALIZATION_FAILURE] Streaming Runner initialization failed, returned -2. Cause: Traceback (most recent call last):
-  File "/databricks/spark/python/pyspark/serializers.py", line 194, in _read_with_length
-    return self.loads(obj)
-           ^^^^^^^^^^^^^^^
-  File "/databricks/spark/python/pyspark/serializers.py", line 702, in loads
-    return cloudpickle.loads(obj, encoding=encoding)
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/Workspace/Users/abiramijayaraman05@gmail.com/FinTel_Databricks/fintel_v6/silver/news.py", line 10, in <module>
-    from ..audit.log import record
-  File "/Workspace/Users/abiramijayaraman05@gmail.com/FinTel_Databricks/fintel_v6/audit/log.py", line 10, in <module>
-    SPOOL=Path(os.getenv('FINTEL_SPOOL_DIR','/local_disk0/fintel-spool')); SPOOL.mkdir(parents=True,exist_ok=True)
-                                                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/lib/python3.12/pathlib.py", line 1313, in mkdir
-    os.mkdir(self, mode)
-PermissionError: [Errno 13] Permission denied: '/local_disk0/fintel-spool'
+=== PROCESSING OUTCOMES ===
++---------+-----+
+|outcome  |count|
++---------+-----+
+|CANONICAL|11   |
+|REJECTED |80   |
++---------+-----+
 
-During handling of the above exception, another exception occurred:
+=== REJECTION REASONS ===
++-------------------------------+-----+
+|reason                         |count|
++-------------------------------+-----+
+|blocked or unverified publisher|77   |
+|company relevance unverified   |3    |
++-------------------------------+-----+
 
-Traceback (most recent call last):
-  File "/databricks/spark/python/pyspark/sql/connect/streaming/worker/foreach_batch_worker.py", line 128, in main
-    func = worker.read_command(pickle_ser, infile)
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/databricks/spark/python/pyspark/worker_util.py", line 71, in read_command
-    command = serializer._read_with_length(file)
-              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/databricks/spark/python/pyspark/serializers.py", line 198, in _read_with_length
-    raise SerializationError("Caused by " + traceback.format_exc())
-pyspark.serializers.SerializationError: Caused by Traceback (most recent call last):
-  File "/databricks/spark/python/pyspark/serializers.py", line 194, in _read_with_length
-    return self.loads(obj)
-           ^^^^^^^^^^^^^^^
-  File "/databricks/spark/python/pyspark/serializers.py", line 702, in loads
-    return cloudpickle.loads(obj, encoding=encoding)
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/Workspace/Users/abiramijayaraman05@gmail.com/FinTel_Databricks/fintel_v6/silver/news.py", line 10, in <module>
-    from ..audit.log import record
-  File "/Workspace/Users/abiramijayaraman05@gmail.com/FinTel_Databricks/fintel_v6/audit/log.py", line 10, in <module>
-    SPOOL=Path(os.getenv('FINTEL_SPOOL_DIR','/local_disk0/fintel-spool')); SPOOL.mkdir(parents=True,exist_ok=True)
-                                                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/lib/python3.12/pathlib.py", line 1313, in mkdir
-    os.mkdir(self, mode)
-PermissionError: [Errno 13] Permission denied: '/local_disk0/fintel-spool'
+=== SENTIMENT DISTRIBUTION ===
++---------+-----+
+|sentiment|count|
++---------+-----+
+|positive |3    |
+|neutral  |7    |
+|negative |1    |
++---------+-----+
 
- SQLSTATE: XXKST
-
-JVM stacktrace:
-org.apache.spark.api.python.StreamingPythonRunner$StreamingPythonRunnerInitializationException
-	at org.apache.spark.api.python.StreamingPythonRunner.init(StreamingPythonRunner.scala:360)
-	at org.apache.spark.sql.connect.planner.StreamingForeachBatchHelper$.$anonfun$pythonForeachBatchWrapper$2(StreamingForeachBatchHelper.scala:385)
-	at com.databricks.spark.connect.service.LocalCredentialsCache$.cacheCredentialsAndRun(LocalCredentialsCache.scala:248)
-	at org.apache.spark.sql.connect.planner.StreamingForeachBatchHelper$.pythonForeachBatchWrapper(StreamingForeachBatchHelper.scala:365)
-	at org.apache.spark.sql.connect.planner.SparkConnectPlanner.handleWriteStreamOperationStart(SparkConnectPlanner.scala:4380)
-	at org.apache.spark.sql.connect.planner.SparkConnectPlanner.process(SparkConnectPlanner.scala:3532)
-	at org.apache.spark.sql.connect.execution.ExecuteThreadRunner.handleCommand(ExecuteThreadRunner.scala:424)
-	at org.apache.spark.sql.connect.execution.ExecuteThreadRunner.$anonfun$executeInternal$1(ExecuteThreadRunner.scala:312)
-	at org.apache.spark.sql.connect.execution.ExecuteThreadRunner.$anonfun$executeInternal$1$adapted(ExecuteThreadRunner.scala:243)
-	at org.apache.spark.sql.connect.service.SessionHolder.$anonfun$withSession$2(SessionHolder.scala:536)
-	at org.apache.spark.sql.SparkSession.withActive(SparkSession.scala:860)
-	at org.apache.spark.sql.connect.service.SessionHolder.$anonfun$withSession$1(SessionHolder.scala:536)
-	at org.apache.spark.JobArtifactSet$.withActiveJobArtifactState(JobArtifactSet.scala:97)
-	at org.apache.spark.sql.artifact.ArtifactManager.$anonfun$withResources$1(ArtifactManager.scala:148)
-	at org.apache.spark.sql.artifact.ArtifactManager.withClassLoaderIfNeeded(ArtifactManager.scala:142)
-	at org.apache.spark.sql.artifact.ArtifactManager.withResources(ArtifactManager.scala:147)
-	at org.apache.spark.sql.connect.service.SessionHolder.withSession(SessionHolder.scala:535)
-	at org.apache.spark.sql.connect.execution.ExecuteThreadRunner.executeInternal(ExecuteThreadRunner.scala:243)
-	at org.apache.spark.sql.connect.execution.ExecuteThreadRunner.$anonfun$execute$1(ExecuteThreadRunner.scala:147)
-	at scala.runtime.java8.JFunction0$mcV$sp.apply(JFunction0$mcV$sp.scala:18)
-	at com.databricks.spark.connect.service.UtilizationMetrics.recordActiveQueries(UtilizationMetrics.scala:43)
-	at com.databricks.spark.connect.service.UtilizationMetrics.recordActiveQueries$(UtilizationMetrics.scala:40)
-	at org.apache.spark.sql.connect.execution.ExecuteThreadRunner.recordActiveQueries(ExecuteThreadRunner.scala:59)
-	at org.apache.spark.sql.connect.execution.ExecuteThreadRunner.org$apache$spark$sql$connect$execution$ExecuteThreadRunner$$execute(ExecuteThreadRunner.scala:145)
-	at org.apache.spark.sql.connect.execution.ExecuteThreadRunner$ExecutionThread.$anonfun$run$2(ExecuteThreadRunner.scala:625)
-	at scala.runtime.java8.JFunction0$mcV$sp.apply(JFunction0$mcV$sp.scala:18)
-	at com.databricks.unity.UCSEphemeralState$Handle.runWith(UCSEphemeralState.scala:51)
-	at com.databricks.unity.HandleImpl.runWith(UCSHandle.scala:106)
-	at com.databricks.unity.HandleImpl.$anonfun$runWithAndClose$1(UCSHandle.scala:115)
-	at scala.util.Using$.resource(Using.scala:296)
-	at com.databricks.unity.HandleImpl.runWithAndClose(UCSHandle.scala:114)
-	at org.apache.spark.sql.connect.execution.ExecuteThreadRunner$ExecutionThread.run(ExecuteThreadRunner.scala:625)
+=== DEDUPLICATION RESULTS ===
+Exact duplicates: 0
+Semantic duplicates: 0
+Records with semantic embeddings: 11
+=== FINBERT SENTIMENT RESULTS ===
