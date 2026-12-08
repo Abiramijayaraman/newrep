@@ -1,457 +1,66 @@
-=== TABLE SCHEMAS ===
+STARTING DASHBOARD INTEGRATION
 
-silver.live_news:
+fintel.silver.live_news
 struct<topic:string,article_id:string,symbol:string,headline:string,text:string,publisher:string,url:string,outcome:string,canonical_id:string,content_hash:string,sentiment:string,model:string,reason:string,query_id:string,partition:int,offset:bigint,batch_id:bigint,published_at:timestamp,fetched_at:timestamp,silver_processed_at:timestamp,positive:double,negative:double,neutral:double,score:double,similarity:double,embedding:array<float>,control:boolean,historical:boolean>
 
-silver.live_stock:
+fintel.silver.live_stock
 struct<topic:string,partition:int,offset:bigint,bronze_ingested_at:timestamp,kind:string,symbol:string,event_id:string,price:double,volume:double,volume_kind:string,event_time:timestamp,fetched_at:timestamp,source:string,timestamp_quality:string,mode:string,control:boolean,snapshot:boolean,silver_processed_at:timestamp>
 
-gold.live_stock:
-struct<symbol:string,window_start:timestamp,window_end:timestamp,open:double,high:double,low:double,close:double,tick_count:bigint,volume:double,volatility:double>
+fintel.silver.live_stock_rejected
+struct<topic:string,partition:int,offset:bigint,bronze_ingested_at:timestamp,raw_payload:string,kind:string,symbol:string,event_id:string,price:double,volume:double,volume_kind:string,event_time:timestamp,fetched_at:timestamp,source:string,timestamp_quality:string,mode:string,control:boolean,snapshot:boolean,valid:boolean>
 
-gold.live_news:
-struct<symbol:string,window_start:timestamp,window_end:timestamp,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint>
-
-gold.live_joined:
+fintel.gold.combined_analytics
 struct<symbol:string,window_start:timestamp,window_end:timestamp,open:double,high:double,low:double,close:double,tick_count:bigint,volume:double,volatility:double,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint,price_change_pct:double>
 
-gold.financial_news:
+fintel.gold.company_sentiment
+struct<symbol:string,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint,latest_news_time:timestamp>
+
+fintel.gold.financial_news
 struct<symbol:string,headline:string,publisher:string,published_at:timestamp,sentiment:string,score:double,positive:double,negative:double,neutral:double,historical:boolean,model:string>
 
-gold.latest_market:
+fintel.gold.latest_market
 struct<symbol:string,price:double,event_time:timestamp,fetched_at:timestamp,source:string,timestamp_quality:string,mode:string>
 
-metadata.securities:
-struct<symbol:string,name:string,isin:string,nifty50:boolean,aliases:array<string>,listed:boolean,updated_at:timestamp>
+fintel.gold.live_joined
+struct<symbol:string,window_start:timestamp,window_end:timestamp,open:double,high:double,low:double,close:double,tick_count:bigint,volume:double,volatility:double,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint,price_change_pct:double>
 
-metadata.active_subscriptions:
+fintel.gold.live_news
+struct<symbol:string,window_start:timestamp,window_end:timestamp,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint>
+
+fintel.gold.live_stock
+struct<symbol:string,window_start:timestamp,window_end:timestamp,open:double,high:double,low:double,close:double,tick_count:bigint,volume:double,volatility:double>
+
+fintel.gold.market_analytics
+struct<symbol:string,window_start:timestamp,window_end:timestamp,open:double,high:double,low:double,close:double,tick_count:bigint,volume:double,volatility:double>
+
+fintel.gold.news_analytics
+struct<symbol:string,window_start:timestamp,window_end:timestamp,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint>
+
+fintel.metadata.active_subscriptions
 struct<symbol:string,pinned:boolean,active:boolean,requested_at:timestamp,lease_until:timestamp>
 
-metadata.reference_prices:
-struct<symbol:string,session_date:date,open:double,close:double,fetched_at:timestamp>
-
-metadata.preview_market_samples:
+fintel.metadata.preview_market_samples
 struct<mode:string,symbol:string,sample_at:timestamp,event_time:timestamp,price:double,source:string,updated_at:timestamp>
 
-metadata.preview_news:
+fintel.metadata.preview_news
 struct<mode:string,article_id:string,symbol:string,headline:string,publisher:string,url:string,published_at:timestamp,discovered_at:timestamp,source_status:string>
 
-metadata.provider_status:
+fintel.metadata.producer_outbox
+struct<delivery_id:string,mode:string,kind:string,topic:string,message_key:string,payload:string,status:string,created_at:timestamp,sent_at:timestamp,attempts:int,last_error:string>
+
+fintel.metadata.provider_status
 struct<mode:string,symbol:string,kind:string,status:string,detail:string,updated_at:timestamp>
 
-audit.producer_events:
+fintel.metadata.reference_prices
+struct<symbol:string,session_date:date,open:double,close:double,fetched_at:timestamp>
+
+fintel.metadata.registry_refresh
+struct<refresh_date:string,company_count:bigint,nifty_count:bigint,refreshed_at:timestamp>
+
+fintel.metadata.securities
+struct<symbol:string,name:string,isin:string,nifty50:boolean,aliases:array<string>,listed:boolean,updated_at:timestamp>
+
+fintel.audit.producer_events
 struct<audit_id:string,run_id:string,mode:string,kind:string,stage:string,status:string,input_count:bigint,output_count:bigint,pending_count:bigint,duration_ms:double,details:string,recorded_at:timestamp>
 
-audit.demo_silver_performance:
-struct<Query_ID:string,Attempt_ID:string,Batch:bigint,Input:bigint,Output:bigint,Accepted:bigint,Collect_ms:double,Validation_ms:double,MiniLM_ms:double,Cosine_ms:double,FinBERT_ms:double,DataFrame_ms:double,Delta_Write_ms:double,Semantic_Enabled:boolean,Total_ms:double>
-
-=== EXISTING DASHBOARD BACKEND ===
-
-import os
-import re
-
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
-
-from databricks import sql
-from databricks.sdk.core import Config
-
-MODE = "live"
-IST = ZoneInfo("Asia/Kolkata")
-ACTIVE_LIMIT = 55
-
-
-def now():
-
-    return datetime.now(timezone.utc)
-
-
-def flag(key, default=False):
-
-    return os.getenv(
-        key, str(default)
-    ).lower() in ("true", "1", "yes", "on")
-
-
-def connect():
-
-    config = Config()
-
-    warehouse = os.environ[
-        "DATABRICKS_WAREHOUSE_ID"
-    ]
-
-    return sql.connect(
-
-        server_hostname=config.host.replace(
-            "https://", ""
-        ).rstrip("/"),
-
-        http_path=(
-            f"/sql/1.0/warehouses/{warehouse}"
-        ),
-
-        credentials_provider=lambda: (
-            config.authenticate
-        )
-
-    )
-
-
-# Logical names used by the original dashboard.
-
-TABLES = {
-
-    "securities":
-        "fintel.metadata.securities",
-
-    "subscriptions":
-        "fintel.metadata.active_subscriptions",
-
-    "reference_prices":
-        "fintel.metadata.reference_prices",
-
-    "preview_market_samples":
-        """(
-            SELECT *
-            FROM fintel.metadata.preview_market_samples
-            WHERE mode = 'live'
-        )""",
-
-    "preview_news":
-        """(
-            SELECT *
-            FROM fintel.metadata.preview_news
-            WHERE mode = 'live'
-        )""",
-
-    "market_samples":
-        """(
-            SELECT
-                symbol,
-                event_time AS sample_at,
-                event_time,
-                price
-            FROM fintel.silver.live_stock
-            WHERE COALESCE(control, false) = false
-        )""",
-
-    "market_bars":
-        """(
-            SELECT
-                symbol,
-                window_end AS bar_end,
-                close
-            FROM fintel.gold.live_stock
-            WHERE symbol <> '__CLOCK__'
-        )""",
-
-    "news":
-        """(
-            SELECT
-                *,
-                silver_processed_at AS available_at
-            FROM fintel.silver.live_news
-            WHERE outcome = 'CANONICAL'
-        )""",
-
-    "latest_market":
-        "fintel.gold.latest_market",
-
-    "gold_stock":
-        "fintel.gold.market_analytics",
-
-    "gold_news":
-        "fintel.gold.news_analytics",
-
-    "gold_join":
-        "fintel.gold.combined_analytics",
-
-    "pipeline_runs":
-        """(
-            SELECT
-                run_id,
-                status,
-                recorded_at AS started_at,
-                recorded_at AS completed_at
-            FROM fintel.audit.producer_events
-            WHERE mode = 'live'
-        )"""
-
-}
-
-
-def translate(statement):
-
-    # Replace PostgreSQL logical table names
-    # with their Databricks equivalents.
-
-    def replace_table(match):
-
-        prefix = match.group(1)
-
-        name = match.group(2)
-
-        return (
-            prefix + TABLES.get(name.lower(), name)
-        )
-
-    statement = re.sub(
-
-        r"(\b(?:FROM|JOIN)\s+)([a-zA-Z_]\w*)",
-
-        replace_table,
-
-        statement,
-
-        flags=re.IGNORECASE
-
-    )
-
-    # PostgreSQL numeric cast.
-
-    statement = re.sub(
-
-        r"([\w.]+)::numeric",
-
-        r"CAST(\1 AS DOUBLE)",
-
-        statement
-
-    )
-
-    # Convert parameterized hour intervals.
-
-    statement = statement.replace(
-
-        "(%s*interval '1 hour')",
-
-        "(%s * INTERVAL 1 HOUR)"
-
-    )
-
-    return statement
-
-
-def execute(statement, args=(), fetch=True):
-
-    # Databricks native parameter markers.
-
-    statement = statement.replace("%s", "?")
-
-    with connect() as conn:
-
-        with conn.cursor() as cursor:
-
-            cursor.execute(
-                statement,
-                tuple(args)
-            )
-
-            if not fetch:
-
-                return []
-
-            columns = [
-
-                item[0]
-
-                for item in cursor.description
-
-            ]
-
-            return [
-
-                dict(zip(columns, row))
-
-                for row in cursor.fetchall()
-
-            ]
-
-
-def query(statement, args=()):
-
-    return execute(
-        translate(statement),
-        args
-    )
-
-
-# Dynamic subscription management.
-# Preserve pinned Nifty 50 subscriptions.
-
-def subscribe(symbol):
-
-    execute("""
-
-        MERGE INTO
-            fintel.metadata.active_subscriptions t
-
-        USING (
-
-            SELECT
-                symbol,
-                nifty50
-
-            FROM fintel.metadata.securities
-
-            WHERE symbol = %s
-              AND listed = true
-
-        ) s
-
-        ON t.symbol = s.symbol
-
-        WHEN MATCHED THEN UPDATE SET
-
-            t.active = true,
-
-            t.requested_at = current_timestamp(),
-
-            t.lease_until =
-                current_timestamp() + INTERVAL 30 MINUTES
-
-        WHEN NOT MATCHED THEN INSERT (
-
-            symbol,
-            pinned,
-            active,
-            requested_at,
-            lease_until
-
-        )
-
-        VALUES (
-
-            s.symbol,
-            s.nifty50,
-            true,
-            current_timestamp(),
-            current_timestamp() + INTERVAL 30 MINUTES
-
-        )
-
-    """, (symbol,), fetch=False)
-
-
-def renew(symbol):
-
-    execute("""
-
-        UPDATE fintel.metadata.active_subscriptions
-
-        SET lease_until =
-            current_timestamp() + INTERVAL 30 MINUTES
-
-        WHERE symbol = %s
-          AND active = true
-
-    """, (symbol,), fetch=False)
-
-
-
-=== SILVER ADAPTER ===
-
-import os
-import time
- 
-# Configure the streaming worker independently of the notebook
- 
-os.environ["LIVE_TICK"] = "true"
-os.environ["FINTEL_CATALOG"] = "fintel"
- 
-os.environ["FINTEL_V6_DATA"] = (
-    "/Volumes/fintel/metadata/checkpoints/fintel_v6"
-)
- 
-os.environ["FINTEL_SPOOL_DIR"] = "/tmp/fintel-spool"
- 
-MODEL_CACHE = "/Volumes/fintel/metadata/models/huggingface"
- 
-os.environ["HF_HOME"] = MODEL_CACHE
-os.environ["HF_HUB_CACHE"] = MODEL_CACHE
-os.environ["SENTENCE_TRANSFORMERS_HOME"] = MODEL_CACHE
- 
-os.environ["NLP_CPU_THREADS"] = "4"
-os.environ["NLP_MAX_TOKENS"] = "128"
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
-os.environ["FINBERT_PANDAS_UDF"] = "false"
- 
-os.environ["SEMANTIC_DEDUP_ENABLED"] = "true"
-os.environ["SEMANTIC_AUTO_DISABLE"] = "false"
-os.environ["SEMANTIC_THRESHOLD"] = "0.90"
- 
-# Maintain processing state within the streaming worker
- 
-_processor = None
-_registry_cache = None
-_registry_loaded_at = 0
- 
- 
-def process_batch(batch_df, batch_id):
- 
-    global _processor
-    global _registry_cache
-    global _registry_loaded_at
- 
-    # Use the Spark session belonging to the micro-batch
- 
-    session = batch_df.sparkSession
- 
-    from fintel_v6.silver import news
- 
-    # Retrieve and cache actual Delta registry records
- 
-    def registry_query(statement, args=()):
- 
-        global _registry_cache
-        global _registry_loaded_at
- 
-        normalized = " ".join(statement.lower().split())
- 
-        if normalized == (
-            "select symbol,aliases from securities where listed"
-        ):
- 
-            if (
-                _registry_cache is None
-                or time.monotonic() - _registry_loaded_at > 60
-            ):
- 
-                _registry_cache = [
-                    row.asDict()
-                    for row in session.table(
-                        "fintel.metadata.securities"
-                    )
-                    .where("listed = true")
-                    .select("symbol", "aliases")
-                    .collect()
-                ]
- 
-                _registry_loaded_at = time.monotonic()
- 
-            return _registry_cache
- 
-        raise RuntimeError(
-            "Unsupported database query in demo mode: "
-            + statement
-        )
- 
-    news.query = registry_query
- 
-    # Initialize existing Silver processing logic once
-    # per streaming worker and reuse its NLP models.
- 
-    if _processor is None:
- 
-        _processor = news.prepare(
-            session,
-            benchmark=True
-        )
- 
-    # Execute the original Silver processing function
- 
-    _processor(batch_df, batch_id)
-
-
-SUCCESS: BACKEND DETAILS EXTRACTED
+READY FOR DASHBOARD IMPLEMENTATION
