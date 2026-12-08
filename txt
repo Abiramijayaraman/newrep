@@ -1,55 +1,51 @@
-============================================================
-ACTUAL TABLE SCHEMAS
-============================================================
+=== TABLE SCHEMAS ===
 
-fintel.silver.live_news
+silver.live_news:
 struct<topic:string,article_id:string,symbol:string,headline:string,text:string,publisher:string,url:string,outcome:string,canonical_id:string,content_hash:string,sentiment:string,model:string,reason:string,query_id:string,partition:int,offset:bigint,batch_id:bigint,published_at:timestamp,fetched_at:timestamp,silver_processed_at:timestamp,positive:double,negative:double,neutral:double,score:double,similarity:double,embedding:array<float>,control:boolean,historical:boolean>
 
-fintel.silver.live_stock
+silver.live_stock:
 struct<topic:string,partition:int,offset:bigint,bronze_ingested_at:timestamp,kind:string,symbol:string,event_id:string,price:double,volume:double,volume_kind:string,event_time:timestamp,fetched_at:timestamp,source:string,timestamp_quality:string,mode:string,control:boolean,snapshot:boolean,silver_processed_at:timestamp>
 
-fintel.gold.live_stock
+gold.live_stock:
 struct<symbol:string,window_start:timestamp,window_end:timestamp,open:double,high:double,low:double,close:double,tick_count:bigint,volume:double,volatility:double>
 
-fintel.gold.live_news
+gold.live_news:
 struct<symbol:string,window_start:timestamp,window_end:timestamp,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint>
 
-fintel.gold.live_joined
+gold.live_joined:
 struct<symbol:string,window_start:timestamp,window_end:timestamp,open:double,high:double,low:double,close:double,tick_count:bigint,volume:double,volatility:double,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint,price_change_pct:double>
 
-fintel.gold.financial_news
+gold.financial_news:
 struct<symbol:string,headline:string,publisher:string,published_at:timestamp,sentiment:string,score:double,positive:double,negative:double,neutral:double,historical:boolean,model:string>
 
-fintel.gold.latest_market
+gold.latest_market:
 struct<symbol:string,price:double,event_time:timestamp,fetched_at:timestamp,source:string,timestamp_quality:string,mode:string>
 
-fintel.metadata.securities
+metadata.securities:
 struct<symbol:string,name:string,isin:string,nifty50:boolean,aliases:array<string>,listed:boolean,updated_at:timestamp>
 
-fintel.metadata.active_subscriptions
+metadata.active_subscriptions:
 struct<symbol:string,pinned:boolean,active:boolean,requested_at:timestamp,lease_until:timestamp>
 
-fintel.metadata.reference_prices
+metadata.reference_prices:
 struct<symbol:string,session_date:date,open:double,close:double,fetched_at:timestamp>
 
-fintel.metadata.preview_market_samples
+metadata.preview_market_samples:
 struct<mode:string,symbol:string,sample_at:timestamp,event_time:timestamp,price:double,source:string,updated_at:timestamp>
 
-fintel.metadata.preview_news
+metadata.preview_news:
 struct<mode:string,article_id:string,symbol:string,headline:string,publisher:string,url:string,published_at:timestamp,discovered_at:timestamp,source_status:string>
 
-fintel.metadata.provider_status
+metadata.provider_status:
 struct<mode:string,symbol:string,kind:string,status:string,detail:string,updated_at:timestamp>
 
-fintel.audit.producer_events
+audit.producer_events:
 struct<audit_id:string,run_id:string,mode:string,kind:string,stage:string,status:string,input_count:bigint,output_count:bigint,pending_count:bigint,duration_ms:double,details:string,recorded_at:timestamp>
 
-fintel.audit.demo_silver_performance
+audit.demo_silver_performance:
 struct<Query_ID:string,Attempt_ID:string,Batch:bigint,Input:bigint,Output:bigint,Accepted:bigint,Collect_ms:double,Validation_ms:double,MiniLM_ms:double,Cosine_ms:double,FinBERT_ms:double,DataFrame_ms:double,Delta_Write_ms:double,Semantic_Enabled:boolean,Total_ms:double>
 
-============================================================
-EXISTING DASHBOARD BACKEND
-============================================================
+=== EXISTING DASHBOARD BACKEND ===
 
 import os
 import re
@@ -354,161 +350,7 @@ def renew(symbol):
 
 
 
-============================================================
-GOLD VIEW DEFINITIONS
-============================================================
-
-fintel.gold.financial_news
-CREATE VIEW gold.financial_news (
-  symbol,
-  headline,
-  publisher,
-  published_at,
-  sentiment,
-  score,
-  positive,
-  negative,
-  neutral,
-  historical,
-  model)
-WITH SCHEMA COMPENSATION
-AS SELECT
-
-    symbol,
-
-    headline,
-
-    publisher,
-
-    published_at,
-
-    sentiment,
-
-    score,
-
-    positive,
-
-    negative,
-
-    neutral,
-
-    historical,
-
-    model
-
-FROM fintel.silver.live_news
-
-WHERE outcome = 'CANONICAL'
-
-
-fintel.gold.latest_market
-CREATE VIEW gold.latest_market (
-  symbol,
-  price,
-  event_time,
-  fetched_at,
-  source,
-  timestamp_quality,
-  mode)
-WITH SCHEMA COMPENSATION
-AS SELECT
-
-    symbol,
-
-    price,
-
-    event_time,
-
-    fetched_at,
-
-    source,
-
-    timestamp_quality,
-
-    mode
-
-FROM (
-
-    SELECT
-
-        *,
-
-        ROW_NUMBER() OVER (
-
-            PARTITION BY symbol
-
-            ORDER BY
-                event_time DESC,
-                fetched_at DESC,
-                event_id DESC
-
-        ) AS rn
-
-    FROM fintel.silver.live_stock
-
-    WHERE COALESCE(control, false) = false
-
-)
-
-WHERE rn = 1
-
-
-============================================================
-EXISTING AUDIT IMPLEMENTATION
-============================================================
-
---- fintel_v6/audit/log.py ---
-"""Durable local audit spool; PostgreSQL mirror is asynchronous and idempotent."""
-import os
-from pathlib import Path
-import json, logging, sqlite3, time, uuid, threading
-from datetime import datetime
-from psycopg.types.json import Jsonb
-from ..common.settings import DATA,RUN,now
-from ..common.db import connect
-LOG=logging.getLogger(__name__)
-SPOOL=Path(os.getenv('FINTEL_SPOOL_DIR','/tmp/fintel-spool')); SPOOL.mkdir(parents=True,exist_ok=True)
-PATH=SPOOL/'audit.sqlite'
-def db():
-    c=sqlite3.connect(PATH,timeout=10)
-    c.execute('PRAGMA journal_mode=WAL')
-    c.execute('CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
-    return c
-def record(stage,query_id,batch_id,start,started_perf,status='SUCCESS',input_count=None,output_count=None,**details):
-    elapsed=(time.perf_counter()-started_perf)*1000
-    attempt=uuid.uuid4().hex
-    payload=dict(run_id=RUN,query_id=str(query_id),batch_id=int(batch_id),attempt_id=attempt,stage=stage,status=status,
-        started_at=start.isoformat(),completed_at=now().isoformat(),duration_ms=elapsed,input_count=input_count,output_count=output_count,
-        exact_duplicates=details.pop('exact_duplicates',None),semantic_duplicates=details.pop('semantic_duplicates',None),
-        rejected_count=details.pop('rejected_count',None),late_records=details.pop('late_records',None),
-        watermark_dropped=details.pop('watermark_dropped',None),details=details)
-    with db() as c:
-        c.execute('INSERT INTO pending VALUES(?,?)',(attempt,json.dumps(payload,default=str)))
-    LOG.info('========== %s | %s | batch=%s input=%s output=%s duration=%.1fms %s ==========',stage.upper(),status,batch_id,input_count,output_count,elapsed,details)
-    return elapsed
-def drain():
-    with db() as c:
-        rows=c.execute('SELECT id,payload FROM pending LIMIT 200').fetchall()
-    if not rows: return 0
-    values=[]
-    cols=('run_id','query_id','batch_id','attempt_id','stage','status','started_at','completed_at','duration_ms','input_count','output_count','exact_duplicates','semantic_duplicates','rejected_count','late_records','watermark_dropped','details')
-    for ident,raw in rows:
-        d=json.loads(raw)
-        values.append(tuple(Jsonb(d[k]) if k=='details' else d[k] for k in cols))
-    with connect() as c:
-        with c.cursor() as cur:
-            cur.executemany('INSERT INTO batch_audit ('+','.join(cols)+') VALUES ('+','.join(['%s']*len(cols))+') ON CONFLICT DO NOTHING',values)
-    with db() as c:
-        c.executemany('DELETE FROM pending WHERE id=?',[(r[0],) for r in rows])
-    return len(rows)
-def loop(stop):
-    while not stop.is_set():
-        try: drain()
-        except Exception as exc: LOG.warning('Audit spool pending: %s',type(exc).__name__)
-        stop.wait(1)
-
-
---- fintel_v6/silver/databricks_adapter.py ---
+=== SILVER ADAPTER ===
 
 import os
 import time
@@ -610,130 +452,6 @@ def process_batch(batch_df, batch_id):
     # Execute the original Silver processing function
  
     _processor(batch_df, batch_id)
-
-
---- fintel_v6/common/producer_state.py ---
-
-"""Persistent Azure provider status and producer audit."""
-
-import json
-import uuid
-import threading
-
-from pyspark.sql import functions as F
-from delta.tables import DeltaTable
-
-STATUS_TABLE = "fintel.metadata.provider_status"
-AUDIT_TABLE = "fintel.audit.producer_events"
-
-LOCK = threading.RLock()
-
-
-def write_status(spark, mode, kind, records):
-
-    if not records:
-        return 0
-
-    unique = {}
-
-    for record in records:
-
-        unique[record["symbol"]] = (
-            mode,
-            record["symbol"],
-            kind,
-            record["status"],
-            str(record.get("detail", ""))[:2000]
-        )
-
-    source = spark.createDataFrame(
-        list(unique.values()),
-        """
-        mode STRING,
-        symbol STRING,
-        kind STRING,
-        status STRING,
-        detail STRING
-        """
-    ).withColumn(
-        "updated_at",
-        F.current_timestamp()
-    )
-
-    with LOCK:
-
-        (
-            DeltaTable.forName(
-                spark, STATUS_TABLE
-            )
-            .alias("target")
-            .merge(
-                source.alias("source"),
-                """
-                target.mode = source.mode
-                AND target.symbol = source.symbol
-                AND target.kind = source.kind
-                """
-            )
-            .whenMatchedUpdateAll()
-            .whenNotMatchedInsertAll()
-            .execute()
-        )
-
-    return len(unique)
-
-
-def write_audit(
-    spark,
-    run_id,
-    mode,
-    kind,
-    stage,
-    status,
-    input_count=0,
-    output_count=0,
-    pending_count=0,
-    duration_ms=0.0,
-    details=None
-):
-
-    source = spark.createDataFrame(
-        [(
-            uuid.uuid4().hex,
-            str(run_id),
-            mode,
-            kind,
-            stage,
-            status,
-            int(input_count),
-            int(output_count),
-            int(pending_count),
-            float(duration_ms),
-            json.dumps(details or {}, default=str)
-        )],
-        """
-        audit_id STRING,
-        run_id STRING,
-        mode STRING,
-        kind STRING,
-        stage STRING,
-        status STRING,
-        input_count LONG,
-        output_count LONG,
-        pending_count LONG,
-        duration_ms DOUBLE,
-        details STRING
-        """
-    ).withColumn(
-        "recorded_at",
-        F.current_timestamp()
-    )
-
-    with LOCK:
-
-        source.write.mode("append").saveAsTable(
-            AUDIT_TABLE
-        )
 
 
 SUCCESS: BACKEND DETAILS EXTRACTED
