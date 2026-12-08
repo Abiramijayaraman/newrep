@@ -1,66 +1,35 @@
-STARTING DASHBOARD INTEGRATION
+============================================================
+CREATING FINTEL DASHBOARD BACKEND
+============================================================
+SUCCESS: classified_news
+SUCCESS: market_samples
+SUCCESS: latest_market
+SUCCESS: market_bars
+SUCCESS: gold_stock
+SUCCESS: gold_news
+SUCCESS: gold_join
+SUCCESS: securities
+SUCCESS: subscriptions
+SUCCESS: reference_prices
+SUCCESS: provider_status
+SUCCESS: pipeline_runs
+SUCCESS: alerts
+SUCCESS: provisional_stock
+SUCCESS: integrated_windows
+SUCCESS: Persistent batch audit table created
+SUCCESS: Dashboard read permissions granted
 
-fintel.silver.live_news
-struct<topic:string,article_id:string,symbol:string,headline:string,text:string,publisher:string,url:string,outcome:string,canonical_id:string,content_hash:string,sentiment:string,model:string,reason:string,query_id:string,partition:int,offset:bigint,batch_id:bigint,published_at:timestamp,fetched_at:timestamp,silver_processed_at:timestamp,positive:double,negative:double,neutral:double,score:double,similarity:double,embedding:array<float>,control:boolean,historical:boolean>
+=== DASHBOARD DATA AVAILABILITY ===
+classified_news: 76 records
+market_samples: 5 records
+latest_market: 5 records
+gold_stock: 30 records
+gold_news: 5 records
+gold_join: 5 records
+securities: 2651 records
+integrated_windows: 30 records
+alerts: 0 records
 
-fintel.silver.live_stock
-struct<topic:string,partition:int,offset:bigint,bronze_ingested_at:timestamp,kind:string,symbol:string,event_id:string,price:double,volume:double,volume_kind:string,event_time:timestamp,fetched_at:timestamp,source:string,timestamp_quality:string,mode:string,control:boolean,snapshot:boolean,silver_processed_at:timestamp>
-
-fintel.silver.live_stock_rejected
-struct<topic:string,partition:int,offset:bigint,bronze_ingested_at:timestamp,raw_payload:string,kind:string,symbol:string,event_id:string,price:double,volume:double,volume_kind:string,event_time:timestamp,fetched_at:timestamp,source:string,timestamp_quality:string,mode:string,control:boolean,snapshot:boolean,valid:boolean>
-
-fintel.gold.combined_analytics
-struct<symbol:string,window_start:timestamp,window_end:timestamp,open:double,high:double,low:double,close:double,tick_count:bigint,volume:double,volatility:double,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint,price_change_pct:double>
-
-fintel.gold.company_sentiment
-struct<symbol:string,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint,latest_news_time:timestamp>
-
-fintel.gold.financial_news
-struct<symbol:string,headline:string,publisher:string,published_at:timestamp,sentiment:string,score:double,positive:double,negative:double,neutral:double,historical:boolean,model:string>
-
-fintel.gold.latest_market
-struct<symbol:string,price:double,event_time:timestamp,fetched_at:timestamp,source:string,timestamp_quality:string,mode:string>
-
-fintel.gold.live_joined
-struct<symbol:string,window_start:timestamp,window_end:timestamp,open:double,high:double,low:double,close:double,tick_count:bigint,volume:double,volatility:double,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint,price_change_pct:double>
-
-fintel.gold.live_news
-struct<symbol:string,window_start:timestamp,window_end:timestamp,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint>
-
-fintel.gold.live_stock
-struct<symbol:string,window_start:timestamp,window_end:timestamp,open:double,high:double,low:double,close:double,tick_count:bigint,volume:double,volatility:double>
-
-fintel.gold.market_analytics
-struct<symbol:string,window_start:timestamp,window_end:timestamp,open:double,high:double,low:double,close:double,tick_count:bigint,volume:double,volatility:double>
-
-fintel.gold.news_analytics
-struct<symbol:string,window_start:timestamp,window_end:timestamp,news_count:bigint,avg_sentiment:double,positive_count:bigint,negative_count:bigint,neutral_count:bigint>
-
-fintel.metadata.active_subscriptions
-struct<symbol:string,pinned:boolean,active:boolean,requested_at:timestamp,lease_until:timestamp>
-
-fintel.metadata.preview_market_samples
-struct<mode:string,symbol:string,sample_at:timestamp,event_time:timestamp,price:double,source:string,updated_at:timestamp>
-
-fintel.metadata.preview_news
-struct<mode:string,article_id:string,symbol:string,headline:string,publisher:string,url:string,published_at:timestamp,discovered_at:timestamp,source_status:string>
-
-fintel.metadata.producer_outbox
-struct<delivery_id:string,mode:string,kind:string,topic:string,message_key:string,payload:string,status:string,created_at:timestamp,sent_at:timestamp,attempts:int,last_error:string>
-
-fintel.metadata.provider_status
-struct<mode:string,symbol:string,kind:string,status:string,detail:string,updated_at:timestamp>
-
-fintel.metadata.reference_prices
-struct<symbol:string,session_date:date,open:double,close:double,fetched_at:timestamp>
-
-fintel.metadata.registry_refresh
-struct<refresh_date:string,company_count:bigint,nifty_count:bigint,refreshed_at:timestamp>
-
-fintel.metadata.securities
-struct<symbol:string,name:string,isin:string,nifty50:boolean,aliases:array<string>,listed:boolean,updated_at:timestamp>
-
-fintel.audit.producer_events
-struct<audit_id:string,run_id:string,mode:string,kind:string,stage:string,status:string,input_count:bigint,output_count:bigint,pending_count:bigint,duration_ms:double,details:string,recorded_at:timestamp>
-
-READY FOR DASHBOARD IMPLEMENTATION
+============================================================
+SUCCESS: DASHBOARD SERVING LAYER CREATED
+============================================================
