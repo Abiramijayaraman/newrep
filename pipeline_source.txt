@@ -1,0 +1,4003 @@
+
+============================================================
+fintel_v6/__init__.py
+============================================================
+
+
+============================================================
+fintel_v6/audit/__init__.py
+============================================================
+
+
+============================================================
+fintel_v6/audit/log.py
+============================================================
+"""Durable local audit spool; PostgreSQL mirror is asynchronous and idempotent."""
+import os
+from pathlib import Path
+import json, logging, sqlite3, time, uuid, threading
+from datetime import datetime
+from psycopg.types.json import Jsonb
+from ..common.settings import DATA,RUN,now
+from ..common.db import connect
+LOG=logging.getLogger(__name__)
+SPOOL=Path(os.getenv('FINTEL_SPOOL_DIR','/tmp/fintel-spool')); SPOOL.mkdir(parents=True,exist_ok=True)
+PATH=SPOOL/'audit.sqlite'
+def db():
+    c=sqlite3.connect(PATH,timeout=10)
+    c.execute('PRAGMA journal_mode=WAL')
+    c.execute('CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
+    return c
+def record(stage,query_id,batch_id,start,started_perf,status='SUCCESS',input_count=None,output_count=None,**details):
+    elapsed=(time.perf_counter()-started_perf)*1000
+    attempt=uuid.uuid4().hex
+    payload=dict(run_id=RUN,query_id=str(query_id),batch_id=int(batch_id),attempt_id=attempt,stage=stage,status=status,
+        started_at=start.isoformat(),completed_at=now().isoformat(),duration_ms=elapsed,input_count=input_count,output_count=output_count,
+        exact_duplicates=details.pop('exact_duplicates',None),semantic_duplicates=details.pop('semantic_duplicates',None),
+        rejected_count=details.pop('rejected_count',None),late_records=details.pop('late_records',None),
+        watermark_dropped=details.pop('watermark_dropped',None),details=details)
+    with db() as c:
+        c.execute('INSERT INTO pending VALUES(?,?)',(attempt,json.dumps(payload,default=str)))
+    LOG.info('========== %s | %s | batch=%s input=%s output=%s duration=%.1fms %s ==========',stage.upper(),status,batch_id,input_count,output_count,elapsed,details)
+    return elapsed
+def drain():
+    with db() as c:
+        rows=c.execute('SELECT id,payload FROM pending LIMIT 200').fetchall()
+    if not rows: return 0
+    values=[]
+    cols=('run_id','query_id','batch_id','attempt_id','stage','status','started_at','completed_at','duration_ms','input_count','output_count','exact_duplicates','semantic_duplicates','rejected_count','late_records','watermark_dropped','details')
+    for ident,raw in rows:
+        d=json.loads(raw)
+        values.append(tuple(Jsonb(d[k]) if k=='details' else d[k] for k in cols))
+    with connect() as c:
+        with c.cursor() as cur:
+            cur.executemany('INSERT INTO batch_audit ('+','.join(cols)+') VALUES ('+','.join(['%s']*len(cols))+') ON CONFLICT DO NOTHING',values)
+    with db() as c:
+        c.executemany('DELETE FROM pending WHERE id=?',[(r[0],) for r in rows])
+    return len(rows)
+def loop(stop):
+    while not stop.is_set():
+        try: drain()
+        except Exception as exc: LOG.warning('Audit spool pending: %s',type(exc).__name__)
+        stop.wait(1)
+
+
+============================================================
+fintel_v6/audit/progress.py
+============================================================
+import json,time,logging
+from datetime import datetime,timezone
+from pyspark.sql.streaming import StreamingQueryListener
+from .log import record
+from ..common.settings import DATA,flag
+LOG=logging.getLogger(__name__)
+class Progress(StreamingQueryListener):
+    def onQueryStarted(self,event):
+        LOG.info('QUERY START %s %s',event.name,event.id)
+    def onQueryIdle(self,event): pass
+    def onQueryTerminated(self,event):
+        LOG.info('QUERY END %s exception=%s',event.id,event.exception)
+    def onQueryProgress(self,event):
+        try:
+            p=json.loads(event.progress.json)
+            name=p.get('name') or 'stream'
+            # foreachBatch stages already emit durable commit/failure audit.
+            if name.startswith('serving_'): return
+            count=p.get('numInputRows',0); dur=p.get('durationMs',{}).get('triggerExecution',0)
+            if not count and not p.get('stateOperators'): return
+            if name=='silver_news':
+                name='silver_news_trigger'
+                if flag('SEMANTIC_AUTO_DISABLE',True) and count and dur>=2000:
+                    latch=DATA/'semantic-disabled.txt'
+                    if not latch.exists(): latch.write_text('Spark full trigger exceeded 2000ms: '+str(dur))
+            state=p.get('stateOperators',[])
+            sink=p.get('sink',{}).get('numOutputRows')
+            dropped=sum(x.get('numRowsDroppedByWatermark',0) for x in state)
+            duplicate=sum(x.get('customMetrics',{}).get('numDroppedDuplicateRows',0) for x in state)
+            start=datetime.fromisoformat(p['timestamp'].replace('Z','+00:00'))
+            record(name,p['id'],p['batchId'],start,time.perf_counter()-dur/1000,
+                input_count=count,output_count=sink if sink is not None and sink>=0 else None,
+                exact_duplicates=duplicate,watermark_dropped=dropped,watermark=p.get('eventTime',{}).get('watermark'),
+                input_rate=p.get('inputRowsPerSecond'),process_rate=p.get('processedRowsPerSecond'),
+                state_rows=sum(x.get('numRowsTotal',0) for x in state),spark_duration_ms=dur,
+                within_spec=dur<2000 if name in ('silver_stock','silver_news_trigger') else None)
+        except Exception:
+            LOG.exception('Could not record Spark progress')
+
+
+============================================================
+fintel_v6/bronze/__init__.py
+============================================================
+
+
+============================================================
+fintel_v6/bronze/job.py
+============================================================
+from pyspark.sql import functions as F
+from ..common.settings import BROKER,DATA,kafka_options,STOCK_TOPIC,NEWS_TOPIC
+from ..common.spark import ensure,delta_sink
+import os
+def start(spark,kind):
+    topic=STOCK_TOPIC if kind=='stock' else NEWS_TOPIC
+    cap=os.getenv('STOCK_MAX_OFFSETS','1000') if kind=='stock' else os.getenv('NEWS_MAX_OFFSETS','16')
+    raw=(spark.readStream.format('kafka').option('kafka.bootstrap.servers',os.environ['KAFKA_BROKER']).options(**kafka_options(spark=True)).option('subscribe',topic)
+        .option('startingOffsets','earliest').option('failOnDataLoss','true').option('maxOffsetsPerTrigger',cap).load()
+        .select('topic','partition','offset',F.col('timestamp').alias('kafka_timestamp'),
+                F.col('key').cast('string').alias('kafka_key'),F.col('value').cast('string').alias('raw_payload'),
+                F.current_timestamp().alias('bronze_ingested_at')))
+    raw=raw.filter(
+        ~F.coalesce(
+            F.get_json_object(F.col('raw_payload'), '$.test') == 'true',
+            F.lit(False)
+        )
+    )
+    path=DATA/'bronze'/kind
+    ensure(spark,path,raw.schema)
+    return delta_sink(raw,'bronze_'+kind,path)
+
+
+============================================================
+fintel_v6/common/__init__.py
+============================================================
+
+
+============================================================
+fintel_v6/common/db.py
+============================================================
+from pathlib import Path
+from contextlib import contextmanager
+import psycopg
+from psycopg import sql
+from psycopg.rows import dict_row
+from .settings import DSN, SCHEMA
+@contextmanager
+def connect():
+    if not DSN: raise RuntimeError('Set DATABASE_URL in .env.v6')
+    with psycopg.connect(DSN,connect_timeout=4,row_factory=dict_row,options='-c timezone=Asia/Kolkata') as c:
+        c.execute(sql.SQL('SET search_path TO {}').format(sql.Identifier(SCHEMA)))
+        yield c
+def migrate():
+    if not DSN: raise RuntimeError('Set DATABASE_URL in .env.v6')
+    with psycopg.connect(DSN,connect_timeout=4) as c:
+        c.execute(sql.SQL('CREATE SCHEMA IF NOT EXISTS {}').format(sql.Identifier(SCHEMA)))
+        c.execute(sql.SQL('SET search_path TO {}').format(sql.Identifier(SCHEMA)))
+        c.execute(Path(__file__).with_name('schema.sql').read_text())
+def query(statement,args=()):
+    with connect() as c: return c.execute(statement,args).fetchall()
+def execute(statement,args=()):
+    with connect() as c: c.execute(statement,args)
+
+
+============================================================
+fintel_v6/common/infra.py
+============================================================
+import time,logging
+from kafka.admin import KafkaAdminClient,NewTopic
+from .settings import BROKER,PARTITIONS,STOCK_TOPIC,NEWS_TOPIC,log_setup,kafka_options
+from .db import migrate
+from .nse import refresh
+def main():
+    log_setup()
+    for i in range(120):
+        try:
+            migrate()
+            admin=KafkaAdminClient(bootstrap_servers=BROKER,**kafka_options())
+            try:
+                existing=set(admin.list_topics())
+                new=[NewTopic(x,PARTITIONS,1) for x in (STOCK_TOPIC,NEWS_TOPIC) if x not in existing]
+                if new: raise RuntimeError("Provision missing topics in cloud first: "+str(new))
+            finally: admin.close()
+            refresh()
+            return
+        except Exception as exc:
+            logging.warning('Infrastructure not ready %s/120: %s',i+1,type(exc).__name__)
+            time.sleep(2)
+    raise RuntimeError('Kafka/Postgres/registry startup failed')
+if __name__=='__main__': main()
+
+
+============================================================
+fintel_v6/common/news.py
+============================================================
+import calendar, re, html, hashlib
+from urllib.parse import urlencode,urlparse
+from datetime import datetime,timezone,timedelta
+import requests,feedparser
+from .settings import now
+from .providers import stable
+BLOCKED=('facebook.com','instagram.com','tiktok.com','reddit.com','quora.com','x.com','twitter.com','youtube.com','threads.net','telegram.me','t.me')
+TRUSTED=('reuters.com','bloomberg.com','moneycontrol.com','economictimes.indiatimes.com','business-standard.com','cnbctv18.com','livemint.com','thehindubusinessline.com','nseindia.com','sebi.gov.in','financialexpress.com','ndtvprofit.com','newsable.asianetnews.com','indiashippingnews.com','psuwatch.com','lokmattimes.com','timesofindia.indiatimes.com','timesofindia.com','ndtv.com','thehindu.com','indianexpress.com','hindustantimes.com','businessinsider.in','businessupturn.com','bseindia.com','businessworld.in','theprint.in','fortuneindia.com','outlookbusiness.com')
+def matches_domain(host,domains):
+    return any(host==d or host.endswith('.'+d) for d in domains)
+def host(url):
+    return (urlparse(str(url)).hostname or '').lower().rstrip('.')
+def source_policy(source_url,article_url,publisher):
+    hosts=(host(source_url),host(article_url))
+    if any(matches_domain(h,BLOCKED) for h in hosts): return 'blocked'
+    if re.search(r'\b(facebook|instagram|reddit|quora|tiktok|twitter|youtube)\b',publisher,re.I): return 'blocked'
+    if any(matches_domain(h,TRUSTED) for h in hosts): return 'trusted'
+    return 'unverified'
+def clean(text):
+    return ' '.join(html.unescape(re.sub(r'<[^>]*>',' ',str(text or ''))).split())
+def search_phrase(name,symbol):
+    short=re.sub(r'\s+(?:limited|ltd\.?)\s*$','',name,flags=re.I).strip()
+    return '"'+short+'" when:7d' if short else '"'+symbol+'" when:7d'
+def fetch(row):
+    url='https://news.google.com/rss/search?'+urlencode({'q':search_phrase(row['name'],row['symbol']),'hl':'en-IN','gl':'IN','ceid':'IN:en'})
+    r=requests.get(url,headers={'User-Agent':'Mozilla/5.0'},timeout=(2,5))
+    r.raise_for_status()
+    f=feedparser.parse(r.content)
+    if f.bozo and not f.entries: raise ValueError('RSS parse failed')
+    stamp=now(); out=[]
+    for e in f.entries:
+        src=e.get('source',{})
+        pub=e.get('published_parsed')
+        link=e.get('link','')
+        published=datetime.fromtimestamp(calendar.timegm(pub),timezone.utc).isoformat() if pub else None
+        out.append(dict(kind='news',article_id=stable(e.get('id') or link or e.get('title','')),
+            symbol=row['symbol'],headline=e.get('title',''),raw_text=e.get('summary',''),url=link,
+            publisher=src.get('title',''),publisher_url=src.get('href',''),published_at=published,
+            fetched_at=stamp.isoformat(),raw_entry=dict(e),control=False))
+    return out
+
+def relevant(text,aliases):
+    lower=text.casefold()
+    for alias in aliases:
+        alias=alias.casefold().strip()
+        short=re.sub(r'\b(limited|ltd|ltd\.)\b','',alias).strip(' .')
+        for value in {alias,short}:
+            if len(value)>=3 and re.search(r'(?<!\w)'+re.escape(value)+r'(?!\w)',lower): return True
+    return False
+
+def discovery_status(event,aliases):
+    if event.get('control'): return None
+    try:
+        from .settings import parse_time
+        url=urlparse(str(event.get('url') or ''))
+        if url.scheme not in ('https','http') or not url.hostname or not clean(event.get('headline')): return None
+        if parse_time(event['published_at'])>parse_time(event['fetched_at'])+timedelta(minutes=1): return None
+        policy=source_policy(event.get('publisher_url',''),event.get('url',''),event.get('publisher') or '')
+        if policy=='blocked': return None
+        if re.search(r'\bshare price\s*[-–—]\s*(?:upstox|groww|moneycontrol)\s*$',clean(event.get('headline')),re.I): return None
+        if not relevant(clean(event.get('headline'))+' '+clean(event.get('raw_text')),aliases): return None
+        return 'TRUSTED_PENDING' if policy=='trusted' else 'UNVERIFIED_SOURCE'
+    except (ValueError,TypeError,KeyError,AttributeError): return None
+
+
+============================================================
+fintel_v6/common/nse.py
+============================================================
+"""Daily official registry and dynamically prioritized subscriptions."""
+import csv, io, logging, time
+from pathlib import Path
+import requests
+from .db import connect,query
+from .settings import DATA,ACTIVE_LIMIT,IST,now
+LOG=logging.getLogger(__name__)
+EQUITIES='https://archives.nseindia.com/content/equities/EQUITY_L.csv'
+NIFTY='https://www.niftyindices.com/IndexConstituent/ind_nifty50list.csv'
+def download(url):
+    r=requests.get(url,headers={'User-Agent':'Mozilla/5.0'},timeout=(4,12))
+    r.raise_for_status()
+    return r.content.decode('utf-8-sig')
+def rows(text):
+    return [{k.strip().upper():v.strip() for k,v in x.items() if k and v is not None} for x in csv.DictReader(io.StringIO(text))]
+def refresh(force=False):
+    stamp=DATA/'registry-date'
+    today=now().astimezone(IST).date().isoformat()
+    if not force and stamp.exists() and stamp.read_text()==today and query('SELECT symbol FROM securities LIMIT 1'): return
+    try:
+        equities=rows(download(EQUITIES))
+        nifty=rows(download(NIFTY))
+        names={x['SYMBOL'] for x in nifty if x.get('SYMBOL')}
+        data=[(x['SYMBOL'],x['NAME OF COMPANY'],x.get('ISIN NUMBER'),x['SYMBOL'] in names,[x['SYMBOL'],x['NAME OF COMPANY']]) for x in equities if x.get('SYMBOL') and x.get('NAME OF COMPANY')]
+        if len(data)<500 or len(names)<45: raise ValueError('registry download incomplete')
+        with connect() as c:
+            c.execute('UPDATE securities SET listed=false,nifty50=false')
+            with c.cursor() as cur:
+                cur.executemany("""INSERT INTO securities(symbol,name,isin,nifty50,aliases) VALUES(%s,%s,%s,%s,%s)
+                    ON CONFLICT(symbol) DO UPDATE SET name=excluded.name,isin=excluded.isin,nifty50=excluded.nifty50,aliases=excluded.aliases,listed=true,updated_at=now()""",data)
+            c.execute("""INSERT INTO subscriptions(symbol,pinned) SELECT symbol,true FROM securities WHERE nifty50 AND listed
+                ON CONFLICT(symbol) DO UPDATE SET pinned=true""")
+            c.execute('UPDATE subscriptions SET pinned=false WHERE symbol IN (SELECT symbol FROM securities WHERE NOT nifty50)')
+        stamp.write_text(today)
+        LOG.info('REGISTRY READY equities=%s nifty=%s',len(data),len(names))
+    except Exception:
+        if not query('SELECT symbol FROM securities WHERE listed LIMIT 1'): raise
+        LOG.exception('Registry refresh failed; keeping previous successful list')
+def active():
+    # Recent user requests outrank the default NIFTY 50 prefetch; existing
+    # selected symbols remain active for 30 minutes. No new Spark jobs.
+    return query("""SELECT s.symbol,s.name,s.nifty50,t.requested_at,(t.lease_until>now()) AS leased
+        FROM subscriptions t JOIN securities s USING(symbol)
+        WHERE s.listed AND t.active AND (t.pinned OR t.lease_until>now())
+        ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT %s""",(max(50,ACTIVE_LIMIT),))
+def subscribe(symbol):
+    with connect() as c:
+        row=c.execute('SELECT symbol FROM securities WHERE symbol=%s AND listed',(symbol,)).fetchone()
+        if not row: raise ValueError('Unknown NSE security')
+        c.execute("""INSERT INTO subscriptions(symbol,lease_until) VALUES(%s,now()+interval '30 minutes')
+           ON CONFLICT(symbol) DO UPDATE SET requested_at=now(),lease_until=now()+interval '30 minutes',active=true""",(symbol,))
+def renew(symbol):
+    with connect() as c:
+        c.execute("UPDATE subscriptions SET lease_until=now()+interval '30 minutes' WHERE symbol=%s",(symbol,))
+if __name__=='__main__':
+    from .settings import log_setup
+    log_setup()
+    refresh(True)
+
+
+============================================================
+fintel_v6/common/nse_delta.py
+============================================================
+
+"""Azure Delta-backed NSE registry subscription management."""
+
+from pyspark.sql import functions as F
+from delta.tables import DeltaTable
+from .settings import ACTIVE_LIMIT
+
+SECURITIES = "fintel.metadata.securities"
+
+SUBSCRIPTIONS = "fintel.metadata.active_subscriptions"
+
+
+def search(spark, keyword, limit=20):
+    """Search all listed NSE companies."""
+
+    keyword = str(keyword).strip().lower()
+
+    return [
+        row.asDict()
+        for row in (
+            spark.table(SECURITIES)
+            .filter(F.col("listed"))
+            .filter(
+                F.lower(F.col("symbol")).contains(keyword)
+                |
+                F.lower(F.col("name")).contains(keyword)
+            )
+            .select("symbol", "name", "nifty50")
+            .orderBy(F.desc("nifty50"), "symbol")
+            .limit(int(limit))
+            .collect()
+        )
+    ]
+
+
+def active(spark):
+    """Retrieve pinned and currently leased companies."""
+
+    securities = spark.table(SECURITIES).alias("s")
+
+    subscriptions = spark.table(SUBSCRIPTIONS).alias("t")
+
+    result = (
+        securities
+        .join(subscriptions, "symbol", "inner")
+        .filter(
+            F.col("s.listed")
+            & F.col("t.active")
+            & (
+                F.col("t.pinned")
+                |
+                (
+                    F.col("t.lease_until")
+                    > F.current_timestamp()
+                )
+            )
+        )
+        .select(
+            "symbol",
+            F.col("s.name").alias("name"),
+            F.col("s.nifty50").alias("nifty50"),
+            F.col("t.requested_at").alias("requested_at"),
+            F.coalesce(
+                F.col("t.lease_until")
+                > F.current_timestamp(),
+                F.lit(False)
+            ).alias("leased")
+        )
+        .orderBy(
+            F.desc("nifty50"),
+            F.desc("requested_at"),
+            "symbol"
+        )
+        .limit(max(50, ACTIVE_LIMIT))
+    )
+
+    return [row.asDict() for row in result.collect()]
+
+
+def subscribe(spark, symbol):
+    """Activate a listed NSE company for 30 minutes."""
+
+    symbol = str(symbol).strip().upper()
+
+    security = (
+        spark.table(SECURITIES)
+        .filter(
+            (F.col("symbol") == symbol)
+            & F.col("listed")
+        )
+        .select("symbol", "nifty50")
+    )
+
+    if not security.take(1):
+        raise ValueError("Unknown NSE security: " + symbol)
+
+    source = (
+        security
+        .withColumn("pinned", F.col("nifty50"))
+        .drop("nifty50")
+        .withColumn("active", F.lit(True))
+        .withColumn(
+            "requested_at",
+            F.current_timestamp()
+        )
+        .withColumn(
+            "lease_until",
+            F.expr(
+                "current_timestamp() + INTERVAL 30 MINUTES"
+            )
+        )
+    )
+
+    (
+        DeltaTable.forName(spark, SUBSCRIPTIONS)
+        .alias("target")
+        .merge(
+            source.alias("source"),
+            "target.symbol = source.symbol"
+        )
+        .whenMatchedUpdate(
+            set={
+                "active": "true",
+                "requested_at": "source.requested_at",
+                "lease_until": "source.lease_until"
+            }
+        )
+        .whenNotMatchedInsertAll()
+        .execute()
+    )
+
+    return symbol
+
+
+def renew(spark, symbol):
+    """Extend an existing subscription by 30 minutes."""
+
+    symbol = str(symbol).strip().upper()
+
+    DeltaTable.forName(
+        spark, SUBSCRIPTIONS
+    ).update(
+        condition=F.col("symbol") == symbol,
+        set={
+            "lease_until": F.expr(
+                "current_timestamp() + INTERVAL 30 MINUTES"
+            )
+        }
+    )
+
+
+def expire(spark):
+    """Deactivate expired non-pinned subscriptions."""
+
+    DeltaTable.forName(
+        spark, SUBSCRIPTIONS
+    ).update(
+        condition=(
+            (~F.col("pinned"))
+            & F.col("active")
+            & (
+                F.col("lease_until").isNull()
+                |
+                (
+                    F.col("lease_until")
+                    <= F.current_timestamp()
+                )
+            )
+        ),
+        set={"active": F.lit(False)}
+    )
+
+
+# ============================================================
+# DAILY NSE REGISTRY REFRESH
+# ============================================================
+
+def refresh(spark, force=False):
+    """Refresh official NSE registry using Azure Delta tables."""
+
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from .nse import download, rows, EQUITIES, NIFTY
+    from pyspark.sql.types import (
+        StructType, StructField, StringType,
+        BooleanType, ArrayType
+    )
+
+    today = datetime.now(
+        ZoneInfo("Asia/Kolkata")
+    ).date().isoformat()
+
+    refresh_table = "fintel.metadata.registry_refresh"
+
+    spark.sql(f"""
+        CREATE TABLE IF NOT EXISTS {refresh_table} (
+            refresh_date STRING,
+            company_count BIGINT,
+            nifty_count BIGINT,
+            refreshed_at TIMESTAMP
+        )
+        USING DELTA
+    """)
+
+    # Skip if today's successful refresh already exists.
+
+    if not force:
+
+        completed = (
+            spark.table(refresh_table)
+            .filter(F.col("refresh_date") == today)
+            .limit(1)
+            .count()
+        )
+
+        if completed:
+            print("Registry already refreshed today")
+            return True
+
+    # ========================================================
+    # DOWNLOAD REAL NSE DATA
+    # ========================================================
+
+    try:
+
+        equities = rows(download(EQUITIES))
+
+        nifty = rows(download(NIFTY))
+
+        nifty_symbols = {
+            row["SYMBOL"]
+            for row in nifty
+            if row.get("SYMBOL")
+        }
+
+        records = [
+            (
+                row["SYMBOL"],
+                row["NAME OF COMPANY"],
+                row.get("ISIN NUMBER"),
+                row["SYMBOL"] in nifty_symbols,
+                [
+                    row["SYMBOL"],
+                    row["NAME OF COMPANY"]
+                ],
+                True
+            )
+            for row in equities
+            if row.get("SYMBOL")
+            and row.get("NAME OF COMPANY")
+        ]
+
+        symbols = {row[0] for row in records}
+
+        # Validate downloads before modifying Delta tables.
+
+        if len(records) < 500:
+            raise ValueError("Incomplete NSE equity registry")
+
+        if len(nifty_symbols) != 50:
+            raise ValueError("Incomplete NIFTY 50 registry")
+
+        if len(symbols) != len(records):
+            raise ValueError("Duplicate company symbols")
+
+        if not nifty_symbols.issubset(symbols):
+            raise ValueError("Missing NIFTY companies")
+
+    except Exception as error:
+
+        existing = (
+            spark.table(SECURITIES)
+            .filter(F.col("listed"))
+            .limit(1)
+            .count()
+        )
+
+        if not existing:
+            raise
+
+        print("WARNING: Registry download or validation failed")
+        print("Reason:", str(error))
+        print("Previous registry retained")
+
+        return False
+
+    print("Downloaded NSE companies:", len(records))
+    print("Downloaded NIFTY companies:", len(nifty_symbols))
+
+    # ========================================================
+    # CREATE VALIDATED SPARK DATAFRAME
+    # ========================================================
+
+    schema = StructType([
+        StructField("symbol", StringType(), False),
+        StructField("name", StringType(), False),
+        StructField("isin", StringType(), True),
+        StructField("nifty50", BooleanType(), False),
+        StructField(
+            "aliases",
+            ArrayType(StringType()),
+            False
+        ),
+        StructField("listed", BooleanType(), False)
+    ])
+
+    registry = (
+        spark.createDataFrame(records, schema)
+        .withColumn("updated_at", F.current_timestamp())
+    )
+
+    # ========================================================
+    # UPDATE COMPANY REGISTRY
+    # ========================================================
+
+    (
+        DeltaTable.forName(spark, SECURITIES)
+        .alias("target")
+        .merge(
+            registry.alias("source"),
+            "target.symbol = source.symbol"
+        )
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .whenNotMatchedBySourceUpdate(
+            set={
+                "listed": "false",
+                "nifty50": "false",
+                "updated_at": "current_timestamp()"
+            }
+        )
+        .execute()
+    )
+
+    # ========================================================
+    # UPDATE DEFAULT NIFTY SUBSCRIPTIONS
+    # ========================================================
+
+    pinned = (
+        registry
+        .filter(F.col("nifty50"))
+        .select("symbol")
+        .withColumn("pinned", F.lit(True))
+        .withColumn("active", F.lit(True))
+        .withColumn(
+            "requested_at",
+            F.current_timestamp()
+        )
+        .withColumn(
+            "lease_until",
+            F.lit(None).cast("timestamp")
+        )
+    )
+
+    (
+        DeltaTable.forName(spark, SUBSCRIPTIONS)
+        .alias("target")
+        .merge(
+            pinned.alias("source"),
+            "target.symbol = source.symbol"
+        )
+        .whenMatchedUpdate(
+            set={
+                "pinned": "true",
+                "active": "true"
+            }
+        )
+        .whenNotMatchedInsertAll()
+        .whenNotMatchedBySourceUpdate(
+            condition="target.pinned = true",
+            set={"pinned": "false"}
+        )
+        .execute()
+    )
+
+    # ========================================================
+    # RECORD SUCCESSFUL REFRESH IN AZURE
+    # ========================================================
+
+    refresh_record = (
+        spark.createDataFrame(
+            [
+                (
+                    today,
+                    len(records),
+                    len(nifty_symbols)
+                )
+            ],
+            """
+            refresh_date STRING,
+            company_count LONG,
+            nifty_count LONG
+            """
+        )
+        .withColumn(
+            "refreshed_at",
+            F.current_timestamp()
+        )
+    )
+
+    (
+        DeltaTable.forName(spark, refresh_table)
+        .alias("target")
+        .merge(
+            refresh_record.alias("source"),
+            "target.refresh_date = source.refresh_date"
+        )
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute()
+    )
+
+    print("SUCCESS: OFFICIAL NSE REGISTRY REFRESHED")
+    print("SUCCESS: NIFTY SUBSCRIPTIONS UPDATED")
+
+    return True
+
+
+============================================================
+fintel_v6/common/outbox.py
+============================================================
+import os
+from pathlib import Path
+"""Bounded sending loop. Accepted events survive broker disconnects on disk."""
+import sqlite3,json,time,logging,uuid
+from kafka import KafkaProducer
+from .settings import DATA,BROKER,now,kafka_options
+from ..audit.log import record
+LOG=logging.getLogger(__name__)
+class Outbox:
+    def __init__(self,kind): self.path=Path(os.getenv('FINTEL_SPOOL_DIR','/local_disk0/fintel-spool'))/(kind+'-outbox.sqlite'); self.path.parent.mkdir(parents=True,exist_ok=True); self.kind=kind
+    def db(self):
+        c=sqlite3.connect(self.path,timeout=10)
+        c.execute('PRAGMA journal_mode=WAL')
+        c.execute('CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,topic TEXT,k TEXT,body TEXT)')
+        c.execute('CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY,created REAL)')
+        return c
+    def put(self,topic,events):
+        with self.db() as c:
+            for e in events:
+                # News exact delivery identity includes company mapping. Stock
+                # publication id distinct from market observation id.
+                ident=e.get('publication_id') or e.get('delivery_id') or uuid.uuid4().hex
+                if e['kind']=='news' and not e.get('control'):
+                    ident=e['article_id']+':'+e['symbol']
+                    if not c.execute('INSERT OR IGNORE INTO seen VALUES(?,?)',(ident,time.time())).rowcount: continue
+                c.execute('INSERT OR IGNORE INTO pending VALUES(?,?,?,?)',(ident,topic,e['symbol'],json.dumps(e,default=str)))
+            c.execute('DELETE FROM seen WHERE created<?',(time.time()-7*86400,))
+    def send_loop(self,stop):
+        producer=None; last=time.monotonic(); sent=0; batch=0; started=now(); perf=time.perf_counter()
+        try:
+            while not stop.is_set():
+                try:
+                    if producer is None:
+                        producer=KafkaProducer(bootstrap_servers=BROKER,**kafka_options(),acks='all',retries=5,linger_ms=10,max_block_ms=5000,request_timeout_ms=10000)
+                    with self.db() as c: rows=c.execute('SELECT * FROM pending ORDER BY rowid LIMIT 500').fetchall()
+                    futures=[(i,producer.send(topic,key=k.encode(),value=body.encode())) for i,topic,k,body in rows]
+                    done=[]
+                    for i,f in futures:
+                        f.get(timeout=12); done.append((i,))
+                    with self.db() as c: c.executemany('DELETE FROM pending WHERE id=?',done)
+                    sent+=len(done)
+                    if time.monotonic()-last>=5:
+                        with self.db() as c: pending=c.execute('SELECT count(*) FROM pending').fetchone()[0]
+                        record('producer_'+self.kind,'producer-'+self.kind,batch,started,perf,input_count=sent,output_count=sent,pending=pending)
+                        last=time.monotonic(); batch+=1; sent=0; started=now(); perf=time.perf_counter()
+                    if not rows: stop.wait(.05)
+                except Exception as exc:
+                    LOG.warning('%s broker unavailable; outbox retained: %s',self.kind,type(exc).__name__)
+                    if producer:
+                        producer.close(timeout=1); producer=None
+                    stop.wait(2)
+        finally:
+            if producer: producer.close(timeout=3)
+
+
+============================================================
+fintel_v6/common/outbox_delta.py
+============================================================
+
+"""Persistent Azure Delta-backed producer outbox."""
+
+import json
+import uuid
+import threading
+
+from pyspark.sql import functions as F
+from delta.tables import DeltaTable
+
+OUTBOX_TABLE = "fintel.metadata.producer_outbox"
+
+# Serialize operations within the same Python process.
+LOCK = threading.RLock()
+
+
+class Outbox:
+
+    def __init__(self, spark, kind, mode="live",
+                 table=OUTBOX_TABLE):
+
+        if kind not in ("news", "stock"):
+            raise ValueError("Invalid producer kind")
+
+        if mode not in ("live", "sim"):
+            raise ValueError("Invalid producer mode")
+
+        self.spark = spark
+        self.kind = kind
+        self.mode = mode
+        self.table = table
+
+    def delivery_identity(self, event):
+        """Preserve original delivery identity rules."""
+
+        if event["kind"] == "news" and not event.get("control"):
+
+            return (
+                str(event["article_id"])
+                + ":"
+                + str(event["symbol"])
+            )
+
+        return str(
+            event.get("publication_id")
+            or event.get("delivery_id")
+            or uuid.uuid4().hex
+        )
+
+    def scope(self):
+        """Restrict operations to this producer and mode."""
+
+        return (
+            (F.col("mode") == self.mode)
+            & (F.col("kind") == self.kind)
+        )
+
+    def put(self, topic, events):
+        """Persist an entire event batch before publishing."""
+
+        expected_topic = (
+            "raw-news-events"
+            if self.kind == "news"
+            else "market-ticks"
+        )
+
+        if self.mode == "sim":
+            expected_topic += "-sim"
+
+        if topic != expected_topic:
+            raise ValueError("Incorrect topic for producer mode")
+
+        if not events:
+            return []
+
+        records = {}
+
+        for event in events:
+
+            if event["kind"] != self.kind:
+                raise ValueError("Event kind mismatch")
+
+            if event.get("mode", self.mode) != self.mode:
+                raise ValueError("Event mode mismatch")
+
+            identity = self.delivery_identity(event)
+
+            payload = dict(event)
+            payload["delivery_id"] = identity
+
+            records[identity] = (
+                identity,
+                self.mode,
+                self.kind,
+                topic,
+                str(event["symbol"]),
+                json.dumps(payload, default=str)
+            )
+
+        source = self.spark.createDataFrame(
+            list(records.values()),
+            """
+            delivery_id STRING,
+            mode STRING,
+            kind STRING,
+            topic STRING,
+            message_key STRING,
+            payload STRING
+            """
+        )
+
+        source = (
+            source
+            .withColumn("status", F.lit("PENDING"))
+            .withColumn(
+                "created_at",
+                F.current_timestamp()
+            )
+            .withColumn(
+                "sent_at",
+                F.lit(None).cast("timestamp")
+            )
+            .withColumn(
+                "attempts",
+                F.lit(0).cast("int")
+            )
+            .withColumn(
+                "last_error",
+                F.lit(None).cast("string")
+            )
+        )
+
+        with LOCK:
+
+            (
+                DeltaTable.forName(
+                    self.spark, self.table
+                )
+                .alias("target")
+                .merge(
+                    source.alias("source"),
+                    """
+                    target.delivery_id = source.delivery_id
+                    AND target.mode = source.mode
+                    AND target.kind = source.kind
+                    """
+                )
+                .whenNotMatchedInsertAll()
+                .execute()
+            )
+
+        return list(records.keys())
+
+    def pending(self, limit=500):
+        """Retrieve pending events in creation order."""
+
+        return [
+            row.asDict()
+            for row in (
+                self.spark.table(self.table)
+                .filter(self.scope())
+                .filter(F.col("status") == "PENDING")
+                .orderBy("created_at", "delivery_id")
+                .limit(int(limit))
+                .collect()
+            )
+        ]
+
+    def pending_count(self):
+
+        return (
+            self.spark.table(self.table)
+            .filter(self.scope())
+            .filter(F.col("status") == "PENDING")
+            .count()
+        )
+
+    def mark_sent(self, delivery_ids):
+        """Mark only broker-acknowledged events as sent."""
+
+        if not delivery_ids:
+            return
+
+        with LOCK:
+
+            DeltaTable.forName(
+                self.spark, self.table
+            ).update(
+                condition=(
+                    self.scope()
+                    & F.col("delivery_id").isin(delivery_ids)
+                    & (F.col("status") == "PENDING")
+                ),
+                set={
+                    "status": F.lit("SENT"),
+                    "sent_at": F.current_timestamp(),
+                    "attempts": F.col("attempts") + 1,
+                    "last_error": F.lit(None).cast("string")
+                }
+            )
+
+    def mark_failed(self, delivery_ids, error):
+        """Record failed delivery without deleting events."""
+
+        if not delivery_ids:
+            return
+
+        with LOCK:
+
+            DeltaTable.forName(
+                self.spark, self.table
+            ).update(
+                condition=(
+                    self.scope()
+                    & F.col("delivery_id").isin(delivery_ids)
+                    & (F.col("status") == "PENDING")
+                ),
+                set={
+                    "attempts": F.col("attempts") + 1,
+                    "last_error": F.lit(str(error)[:1000])
+                }
+            )
+
+    def publish_once(self, producer, limit=500):
+        """Publish persisted events and process broker ACKs."""
+
+        rows = self.pending(limit)
+
+        acknowledged = []
+        failed = {}
+        futures = []
+
+        for row in rows:
+
+            identity = row["delivery_id"]
+
+            try:
+
+                future = producer.send(
+                    row["topic"],
+                    key=row["message_key"].encode("utf-8"),
+                    value=row["payload"].encode("utf-8")
+                )
+
+                futures.append((identity, future))
+
+            except Exception as error:
+
+                failed[identity] = type(error).__name__
+
+        for identity, future in futures:
+
+            try:
+
+                future.get(timeout=12)
+
+                acknowledged.append(identity)
+
+            except Exception as error:
+
+                failed[identity] = type(error).__name__
+
+        # Acknowledged events are marked in a single operation.
+
+        self.mark_sent(acknowledged)
+
+        # Group failed events by error type.
+
+        grouped_errors = {}
+
+        for identity, error in failed.items():
+
+            grouped_errors.setdefault(
+                error, []
+            ).append(identity)
+
+        for error, identities in grouped_errors.items():
+
+            self.mark_failed(identities, error)
+
+        return {
+            "requested": len(rows),
+            "acknowledged": len(acknowledged),
+            "failed": len(failed)
+        }
+
+    def prune(self):
+        """Remove acknowledged events after seven days.
+
+        Pending events are never deleted by retention.
+        """
+
+        with LOCK:
+
+            DeltaTable.forName(
+                self.spark, self.table
+            ).delete(
+                self.scope()
+                & (F.col("status") == "SENT")
+                & (
+                    F.col("sent_at")
+                    < F.expr(
+                        "current_timestamp() - INTERVAL 7 DAYS"
+                    )
+                )
+            )
+
+
+============================================================
+fintel_v6/common/preview.py
+============================================================
+"""Best-effort producer previews, never a substitute for Silver or Gold.
+The stock path sees actual generated events after durable outbox insertion.
+The news path sees discovered RSS entries; source/relevance checks are applied,
+but they have not completed Silver deduplication or FinBERT classification.
+A bounded buffer can drop preview entries only, never Kafka/Delta events.
+"""
+import logging,threading,time
+from urllib.parse import urlparse
+from datetime import timedelta
+from .db import connect
+from .settings import parse_time,now,flag
+from .news import clean,relevant,source_policy,discovery_status
+LOG=logging.getLogger(__name__)
+
+def eligible_news(event,aliases):
+    if event.get('control'): return False
+    headline=clean(event.get('headline'))
+    url=urlparse(str(event.get('url') or ''))
+    if not headline or url.scheme not in ('http','https') or not url.hostname: return False
+    if source_policy(event.get('publisher_url',''),event.get('url',''),event.get('publisher') or '')!='trusted': return False
+    if not relevant(headline+' '+clean(event.get('raw_text')),aliases): return False
+    try:
+        return parse_time(event['published_at'])<=parse_time(event['fetched_at'])+timedelta(minutes=1)
+    except (KeyError,TypeError,ValueError): return False
+
+class Preview:
+    def __init__(self,kind,stop):
+        self.kind=kind; self.stop=stop; self.enabled=flag('V6_PRODUCER_PREVIEW',True)
+        self.lock=threading.Lock(); self.pending={}
+        if self.enabled:
+            threading.Thread(target=self.run,daemon=True,name=kind+'-preview').start()
+    def offer(self,events):
+        if not self.enabled: return
+        with self.lock:
+            for e in events:
+                if e.get('control'): continue
+                key=e['symbol'] if self.kind=='stock' else (e['symbol'],e['article_id'])
+                self.pending[key]=e
+            # Bounded preview only. Durable outbox is independent.
+            while len(self.pending)>1000:
+                self.pending.pop(next(iter(self.pending)))
+    def run(self):
+        aliases={}; last_alias=0.; last_prune=0.
+        while not self.stop.wait(2):
+            with self.lock:
+                events=list(self.pending.values()); self.pending.clear()
+            if not events: continue
+            try:
+                with connect() as c:
+                    if self.kind=='stock':
+                        vals=[]
+                        for e in events:
+                            t=parse_time(e['event_time'])
+                            vals.append((e['symbol'],t.replace(microsecond=0),t,e['price'],e['source']))
+                        with c.cursor() as cur:
+                            cur.executemany("""INSERT INTO preview_market_samples VALUES(%s,%s,%s,%s,%s)
+                                ON CONFLICT(symbol,sample_at) DO UPDATE SET event_time=excluded.event_time,price=excluded.price,source=excluded.source
+                                WHERE excluded.event_time>=preview_market_samples.event_time""",vals)
+                    else:
+                        if not aliases or time.monotonic()-last_alias>300:
+                            aliases={r['symbol']:r['aliases'] for r in c.execute('SELECT symbol,aliases FROM securities WHERE listed')}
+                            last_alias=time.monotonic()
+                        vals=[]
+                        for e in events:
+                            status=discovery_status(e,aliases.get(e['symbol'],[]))
+                            if status:
+                                vals.append((e['article_id'],e['symbol'],clean(e['headline']),e.get('publisher'),e['url'],parse_time(e['published_at']),parse_time(e['fetched_at']),status))
+                        with c.cursor() as cur:
+                            cur.executemany("""INSERT INTO preview_news(article_id,symbol,headline,publisher,url,published_at,discovered_at,source_status) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
+                                ON CONFLICT(article_id,symbol) DO UPDATE SET discovered_at=excluded.discovered_at,source_status=excluded.source_status""",vals)
+                    if time.monotonic()-last_prune>300:
+                        if self.kind=='stock': c.execute("DELETE FROM preview_market_samples WHERE sample_at<now()-interval '2 hours'")
+                        else: c.execute("DELETE FROM preview_news WHERE published_at<now()-interval '7 days'")
+                        last_prune=time.monotonic()
+            except Exception as exc:
+                LOG.warning('Optional %s preview unavailable: %s',self.kind,type(exc).__name__)
+
+
+============================================================
+fintel_v6/common/preview_delta.py
+============================================================
+
+"""Persistent Azure producer previews."""
+
+import math
+import threading
+
+from pyspark.sql import functions as F
+from delta.tables import DeltaTable
+
+from .settings import parse_time, flag
+from .news import clean, discovery_status
+
+MARKET_TABLE = "fintel.metadata.preview_market_samples"
+NEWS_TABLE = "fintel.metadata.preview_news"
+
+LOCK = threading.RLock()
+
+
+class Preview:
+
+    def __init__(self, spark, kind, mode="live"):
+
+        if kind not in ("stock", "news"):
+            raise ValueError("Invalid preview kind")
+
+        if mode not in ("live", "sim"):
+            raise ValueError("Invalid preview mode")
+
+        self.spark = spark
+        self.kind = kind
+        self.mode = mode
+        self.enabled = flag("V6_PRODUCER_PREVIEW", True)
+
+        self.pending = {}
+        self.lock = threading.Lock()
+
+        self.aliases = {}
+        self.last_alias = 0
+
+    def offer(self, events):
+
+        if not self.enabled:
+            return
+
+        with self.lock:
+
+            for event in events:
+
+                if event.get("control"):
+                    continue
+
+                if event["kind"] != self.kind:
+                    continue
+
+                if event.get("mode", self.mode) != self.mode:
+                    continue
+
+                key = (
+                    event["symbol"]
+                    if self.kind == "stock"
+                    else (
+                        event["symbol"],
+                        event["article_id"]
+                    )
+                )
+
+                self.pending[key] = dict(event)
+
+            # Preview is best-effort only.
+            # Never delete durable outbox events.
+
+            while len(self.pending) > 1000:
+
+                self.pending.pop(
+                    next(iter(self.pending))
+                )
+
+    def flush(self):
+
+        with self.lock:
+
+            events = list(self.pending.values())
+            self.pending.clear()
+
+        if not events:
+            return 0
+
+        try:
+
+            if self.kind == "stock":
+                return self.write_stock(events)
+
+            return self.write_news(events)
+
+        except Exception:
+
+            # Restore failed preview batch where possible.
+            # Newer buffered events take precedence.
+
+            with self.lock:
+
+                for event in events:
+
+                    key = (
+                        event["symbol"]
+                        if self.kind == "stock"
+                        else (
+                            event["symbol"],
+                            event["article_id"]
+                        )
+                    )
+
+                    self.pending.setdefault(key, event)
+
+                while len(self.pending) > 1000:
+
+                    self.pending.pop(
+                        next(iter(self.pending))
+                    )
+
+            raise
+
+    def write_stock(self, events):
+
+        records = {}
+
+        for event in events:
+
+            price = float(event["price"])
+
+            if not math.isfinite(price) or price <= 0:
+                continue
+
+            event_time = parse_time(event["event_time"])
+
+            # Preserve the actual provider event timestamp.
+
+            sample_at = event_time.replace(microsecond=0)
+
+            key = (
+                self.mode,
+                event["symbol"],
+                sample_at
+            )
+
+            record = (
+                self.mode,
+                event["symbol"],
+                sample_at,
+                event_time,
+                price,
+                event.get("source")
+            )
+
+            previous = records.get(key)
+
+            if previous is None or event_time >= previous[3]:
+
+                records[key] = record
+
+        if not records:
+            return 0
+
+        source = self.spark.createDataFrame(
+            list(records.values()),
+            """
+            mode STRING,
+            symbol STRING,
+            sample_at TIMESTAMP,
+            event_time TIMESTAMP,
+            price DOUBLE,
+            source STRING
+            """
+        ).withColumn(
+            "updated_at",
+            F.current_timestamp()
+        )
+
+        with LOCK:
+
+            (
+                DeltaTable.forName(
+                    self.spark, MARKET_TABLE
+                )
+                .alias("target")
+                .merge(
+                    source.alias("source"),
+                    """
+                    target.mode = source.mode
+                    AND target.symbol = source.symbol
+                    AND target.sample_at = source.sample_at
+                    """
+                )
+                .whenMatchedUpdateAll(
+                    condition=(
+                        "source.event_time >= target.event_time"
+                    )
+                )
+                .whenNotMatchedInsertAll()
+                .execute()
+            )
+
+        return len(records)
+
+    def write_news(self, events):
+
+        import time
+
+        if (
+            not self.aliases
+            or time.monotonic() - self.last_alias > 300
+        ):
+
+            self.aliases = {
+                row["symbol"]: row["aliases"]
+                for row in (
+                    self.spark.table(
+                        "fintel.metadata.securities"
+                    )
+                    .filter(F.col("listed"))
+                    .select("symbol", "aliases")
+                    .collect()
+                )
+            }
+
+            self.last_alias = time.monotonic()
+
+        records = {}
+
+        for event in events:
+
+            symbol = event["symbol"]
+
+            status = discovery_status(
+                event,
+                self.aliases.get(symbol, [])
+            )
+
+            if not status:
+                continue
+
+            try:
+
+                published_at = parse_time(
+                    event["published_at"]
+                )
+
+                discovered_at = parse_time(
+                    event["fetched_at"]
+                )
+
+            except (KeyError, ValueError, TypeError):
+
+                continue
+
+            key = (
+                self.mode,
+                event["article_id"],
+                symbol
+            )
+
+            record = (
+                self.mode,
+                event["article_id"],
+                symbol,
+                clean(event.get("headline")),
+                event.get("publisher"),
+                event.get("url"),
+                published_at,
+                discovered_at,
+                str(status)
+            )
+
+            previous = records.get(key)
+
+            if previous is None or discovered_at >= previous[7]:
+
+                records[key] = record
+
+        if not records:
+            return 0
+
+        source = self.spark.createDataFrame(
+            list(records.values()),
+            """
+            mode STRING,
+            article_id STRING,
+            symbol STRING,
+            headline STRING,
+            publisher STRING,
+            url STRING,
+            published_at TIMESTAMP,
+            discovered_at TIMESTAMP,
+            source_status STRING
+            """
+        )
+
+        with LOCK:
+
+            (
+                DeltaTable.forName(
+                    self.spark, NEWS_TABLE
+                )
+                .alias("target")
+                .merge(
+                    source.alias("source"),
+                    """
+                    target.mode = source.mode
+                    AND target.article_id = source.article_id
+                    AND target.symbol = source.symbol
+                    """
+                )
+                .whenMatchedUpdateAll(
+                    condition=(
+                        "source.discovered_at >= "
+                        "target.discovered_at"
+                    )
+                )
+                .whenNotMatchedInsertAll()
+                .execute()
+            )
+
+        return len(records)
+
+    def prune(self):
+
+        # Retention applies only to preview tables.
+        # Bronze, Silver, Gold and outbox remain untouched.
+
+        with LOCK:
+
+            if self.kind == "stock":
+
+                DeltaTable.forName(
+                    self.spark, MARKET_TABLE
+                ).delete(
+                    (F.col("mode") == self.mode)
+                    & (
+                        F.col("sample_at")
+                        < F.expr(
+                            "current_timestamp() - INTERVAL 2 HOURS"
+                        )
+                    )
+                )
+
+            else:
+
+                DeltaTable.forName(
+                    self.spark, NEWS_TABLE
+                ).delete(
+                    (F.col("mode") == self.mode)
+                    & (
+                        F.col("published_at")
+                        < F.expr(
+                            "current_timestamp() - INTERVAL 7 DAYS"
+                        )
+                    )
+                )
+
+
+============================================================
+fintel_v6/common/producer.py
+============================================================
+"""Independent stock/news processes. New subscriptions bypass the 600s timer."""
+import argparse,concurrent.futures,logging,os,signal,threading,time,uuid
+from .settings import LIVE,MODE,STOCK_TOPIC,NEWS_TOPIC,NEWS_INTERVAL,now,session_open,log_setup
+from .nse import refresh,active
+from .providers import Simulator,reference,live_quote,stable
+from .news import fetch
+from .outbox import Outbox
+from .preview import Preview
+from .db import execute
+from ..audit.log import record
+LOG=logging.getLogger(__name__)
+def status(symbol,kind,state,detail=''):
+    try: execute("""INSERT INTO provider_status VALUES(%s,%s,%s,%s,now())
+        ON CONFLICT(symbol,kind) DO UPDATE SET status=excluded.status,detail=excluded.detail,updated_at=now()""",(symbol,kind,state,detail))
+    except Exception: LOG.warning('Provider status unavailable')
+def fetch_stock(row):
+    if LIVE:
+        return live_quote(row)
+    return reference(row['symbol'])
+def run(kind,stop):
+    out=Outbox(kind); preview=Preview(kind,stop); sender=threading.Thread(target=out.send_loop,args=(stop,),daemon=True); sender.start()
+    topic=STOCK_TOPIC if kind=='stock' else NEWS_TOPIC
+    # Separate reserved priority workers keep new searches out of NIFTY prefetch backlog.
+    normal=concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    priority=concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    jobs={}; last={}; seen_request={}; cache={}; seq={}; rows=[]; last_registry=0; last_sub=0; last_clock=0
+    run_id=uuid.uuid4().hex; next_registry=0
+    cache_lock=threading.Lock()
+    # Dedicated publication clock: provider HTTP/registry/DB waits cannot stop
+    # generation for symbols that are already active.
+    def ticker():
+        deadline=time.monotonic()
+        while not stop.is_set():
+            try:
+                t=now(); events=[]
+                with cache_lock:
+                    for sym,state in list(cache.items()):
+                        seq[sym]=seq.get(sym,0)+1
+                        if LIVE:
+                            event=dict(state); event['snapshot']=True
+                        else:
+                            event=state.next(sym,run_id,seq[sym],t)
+                        event['publication_id']=stable(run_id,sym,seq[sym])
+                        event['published_at']=t.isoformat()
+                        events.append(event)
+                if events:
+                    out.put(topic,events)
+                    preview.offer(events)
+            except Exception:
+                LOG.exception('Ticker persistence failed')
+                stop.set()
+            deadline+=.1
+            if deadline<time.monotonic(): deadline=time.monotonic()
+            stop.wait(max(0.,deadline-time.monotonic()))
+    ticker_thread=None
+    if kind=='stock':
+        ticker_thread=threading.Thread(target=ticker,daemon=True,name='100ms-publisher')
+        ticker_thread.start()
+    try:
+        while not stop.is_set():
+            mono=time.monotonic()
+            if mono>=next_registry and kind=='news':
+                try: refresh()
+                except Exception: LOG.exception('Registry refresh failed')
+                next_registry=mono+3600
+            if mono-last_sub>=1:
+                try: rows=active()
+                except Exception: LOG.warning('Subscription refresh failed; cached active list retained')
+                last_sub=mono
+            active_symbols={r['symbol'] for r in rows}
+            with cache_lock:
+                for symbol in list(cache):
+                    if symbol not in active_symbols: cache.pop(symbol,None); last.pop(symbol,None)
+            for symbol,(future,request,started,perf,was_urgent) in list(jobs.items()):
+                if not future.done(): continue
+                del jobs[symbol]; last[symbol]=mono; seen_request[symbol]=request
+                try:
+                    result=future.result()
+                    if kind=='news':
+                        out.put(topic,result)
+                        preview.offer(result)
+                        status(symbol,kind,'FETCHED',str(len(result))+' RSS entries')
+                        record('provider_news','provider-news-'+symbol,int(time.time()*1000),started,perf,input_count=len(result),output_count=len(result))
+                    elif LIVE:
+                        old=cache.get(symbol)
+                        if old and result['timestamp_quality']=='fetch' and old['source']==result['source'] and old['price']==result['price']:
+                            result['event_id']=old['event_id']; result['event_time']=old['event_time']
+                        elif result['timestamp_quality']=='fetch':
+                            result['event_id']=stable(result['event_id'],result['fetched_at'])
+                        with cache_lock:
+                            if symbol in active_symbols: cache[symbol]=result
+                        status(symbol,kind,'LIVE_QUOTE',result['source'])
+                        record('provider_stock','provider-stock-'+symbol,int(time.time()*1000),started,perf,input_count=1,output_count=1,source=result['source'])
+                    elif symbol not in cache:
+                        with cache_lock:
+                            if symbol in active_symbols: cache[symbol]=Simulator(result,int(stable(run_id,symbol)[:12],16))
+                        status(symbol,kind,'SIMULATING','previous close='+str(result['close']))
+                        record('provider_stock','provider-stock-'+symbol,int(time.time()*1000),started,perf,input_count=1,output_count=1,source='previous-session OHLC')
+                except Exception as exc:
+                    status(symbol,kind,'UNAVAILABLE',type(exc).__name__)
+                    record('provider_'+kind,'provider-'+kind+'-'+symbol,int(time.time()*1000),started,perf,status='FAILED',error=type(exc).__name__)
+            interval=NEWS_INTERVAL if kind=='news' else float(os.getenv('LIVE_POLL_SECONDS','10')) if LIVE else 86400
+            # Cap queued fetches: prioritize new requests over scheduled refresh.
+            for row in sorted(rows,key=lambda r:(r['leased'],r['requested_at']),reverse=True):
+                sym=row['symbol']; request=row['requested_at']
+                urgent=(sym in seen_request and request>seen_request[sym]) or (not row['nifty50'] and sym not in seen_request) or (sym not in seen_request and row['leased'])
+                if sym in jobs or (not urgent and mono-last.get(sym,-1e9)<interval): continue
+                if kind=='stock' and not LIVE and sym in cache: continue
+                if not urgent and sum(not j[4] for j in jobs.values())>=4: continue
+                if urgent and sum(j[4] for j in jobs.values())>=2: continue
+                fn=fetch if kind=='news' else fetch_stock
+                jobs[sym]=((priority if urgent else normal).submit(fn,row),request,now(),time.perf_counter(),urgent)
+            if mono-last_clock>=10:
+                t=now().isoformat()
+                out.put(topic,[dict(kind=kind,symbol='__CLOCK__',event_id=stable(run_id,t),article_id=stable(run_id,t),event_time=t,published_at=t,fetched_at=t,control=True,mode=MODE)])
+                last_clock=mono
+            stop.wait(.02 if kind=='stock' else .1)
+    finally:
+        normal.shutdown(wait=False,cancel_futures=True); priority.shutdown(wait=False,cancel_futures=True)
+        stop.set()
+        if ticker_thread: ticker_thread.join(timeout=12)
+        sender.join(timeout=15)
+def main():
+    p=argparse.ArgumentParser(); p.add_argument('kind',choices=['stock','news']); a=p.parse_args()
+    log_setup(); stop=threading.Event()
+    for sig in (signal.SIGINT,signal.SIGTERM)+((signal.SIGBREAK,) if hasattr(signal,'SIGBREAK') else ()): signal.signal(sig,lambda *_:stop.set())
+    run(a.kind,stop)
+if __name__=='__main__': main()
+
+
+============================================================
+fintel_v6/common/producer_databricks.py
+============================================================
+
+"""Azure Databricks automatic news and stock producer."""
+
+import os
+import time
+import uuid
+import logging
+import threading
+import concurrent.futures
+
+from collections import deque
+from kafka import KafkaProducer
+
+from . import nse_delta
+from . import providers_delta
+
+from .providers import Simulator, live_quote, stable
+from .news import fetch
+from .settings import now, kafka_options
+from .outbox_delta import Outbox
+from .preview_delta import Preview
+from .producer_state import write_status, write_audit
+
+LOG = logging.getLogger(__name__)
+
+NEWS_INTERVAL = 600
+LIVE_POLL_SECONDS = 10
+TICK_INTERVAL = 0.1
+CLOCK_INTERVAL = 10
+SUBSCRIPTION_INTERVAL = 1
+REGISTRY_INTERVAL = 3600
+
+BATCH_SIZE = 500
+MAX_BUFFER = 30000
+
+
+class AutomaticProducer:
+
+    def __init__(
+        self,
+        spark,
+        kind,
+        mode="live",
+        company_limit=None
+    ):
+
+        if kind not in ("stock", "news"):
+            raise ValueError("Invalid producer kind")
+
+        if mode not in ("live", "sim"):
+            raise ValueError("Invalid producer mode")
+
+        self.spark = spark
+        self.kind = kind
+        self.mode = mode
+        self.company_limit = company_limit
+
+        self.run_id = uuid.uuid4().hex
+
+        self.topic = (
+            "market-ticks"
+            if kind == "stock"
+            else "raw-news-events"
+        )
+
+        if mode == "sim":
+            self.topic += "-sim"
+
+        self.outbox = Outbox(
+            spark,
+            kind=kind,
+            mode=mode
+        )
+
+        self.preview = Preview(
+            spark,
+            kind=kind,
+            mode=mode
+        )
+
+        self.stop = threading.Event()
+        self.lock = threading.RLock()
+
+        self.buffer = deque()
+        self.status_buffer = {}
+
+        self.cache = {}
+        self.seq = {}
+
+        self.last_fetch = {}
+        self.seen_request = {}
+        self.jobs = {}
+
+        self.rows = []
+
+        self.normal = (
+            concurrent.futures.ThreadPoolExecutor(
+                max_workers=4
+            )
+        )
+
+        self.priority = (
+            concurrent.futures.ThreadPoolExecutor(
+                max_workers=2
+            )
+        )
+
+        self.generated = 0
+        self.persisted = 0
+        self.acknowledged = 0
+        self.failed = 0
+        self.fetched_companies = set()
+
+        self.broker = None
+        self.ticker_error = None
+
+    # --------------------------------------------------------
+    # 1. BROKER CONNECTION
+    # --------------------------------------------------------
+
+    def connect_broker(self):
+
+        if self.broker is None:
+
+            self.broker = KafkaProducer(
+                bootstrap_servers=os.environ["KAFKA_BROKER"],
+                **kafka_options(),
+                acks="all",
+                retries=5,
+                linger_ms=10,
+                max_block_ms=5000,
+                request_timeout_ms=10000
+            )
+
+        return self.broker
+
+    # --------------------------------------------------------
+    # 2. ACTIVE COMPANY REGISTRY
+    # --------------------------------------------------------
+
+    def refresh_subscriptions(self):
+
+        rows = nse_delta.active(self.spark)
+
+        if self.company_limit is not None:
+
+            rows = rows[:self.company_limit]
+
+        active_symbols = {
+            row["symbol"]
+            for row in rows
+        }
+
+        with self.lock:
+
+            self.rows = rows
+
+            for symbol in list(self.cache):
+
+                if symbol not in active_symbols:
+
+                    self.cache.pop(symbol, None)
+
+                    self.last_fetch.pop(symbol, None)
+
+            for symbol in list(self.last_fetch):
+
+                if symbol not in active_symbols:
+
+                    self.last_fetch.pop(symbol, None)
+
+                    self.seen_request.pop(symbol, None)
+
+    # --------------------------------------------------------
+    # 3. BUFFERED EVENT GENERATION
+    # --------------------------------------------------------
+
+    def enqueue(self, events):
+
+        if not events:
+            return
+
+        with self.lock:
+
+            if len(self.buffer) + len(events) > MAX_BUFFER:
+
+                raise RuntimeError(
+                    "Producer buffer capacity exceeded"
+                )
+
+            for event in events:
+
+                payload = dict(event)
+                payload["mode"] = self.mode
+
+                self.buffer.append(payload)
+
+            self.generated += len(events)
+
+    # --------------------------------------------------------
+    # 4. INDEPENDENT 100MS STOCK TICKER
+    # --------------------------------------------------------
+
+    def ticker(self):
+
+        deadline = time.monotonic()
+
+        try:
+
+            while not self.stop.is_set():
+
+                timestamp = now()
+                events = []
+
+                with self.lock:
+
+                    for symbol, state in self.cache.items():
+
+                        self.seq[symbol] = (
+                            self.seq.get(symbol, 0) + 1
+                        )
+
+                        sequence = self.seq[symbol]
+
+                        if self.mode == "live":
+
+                            event = dict(state)
+                            event["snapshot"] = True
+
+                        else:
+
+                            event = state.next(
+                                symbol,
+                                self.run_id,
+                                sequence,
+                                timestamp
+                            )
+
+                        event["publication_id"] = stable(
+                            self.run_id,
+                            symbol,
+                            sequence
+                        )
+
+                        event["published_at"] = (
+                            timestamp.isoformat()
+                        )
+
+                        events.append(event)
+
+                self.enqueue(events)
+
+                deadline += TICK_INTERVAL
+
+                current = time.monotonic()
+
+                if deadline < current:
+                    deadline = current
+
+                self.stop.wait(
+                    max(0, deadline - current)
+                )
+
+        except Exception as error:
+
+            self.ticker_error = error
+            self.stop.set()
+
+    # --------------------------------------------------------
+    # 5. FETCH ACTUAL NEWS / STOCK / REFERENCE DATA
+    # --------------------------------------------------------
+
+    def fetch_company(self, row):
+
+        if self.kind == "news":
+
+            return fetch(row)
+
+        if self.mode == "live":
+
+            return live_quote(row)
+
+        return providers_delta.reference(
+            self.spark,
+            row["symbol"]
+        )
+
+    # --------------------------------------------------------
+    # 6. PRIORITY FETCH SCHEDULING
+    # --------------------------------------------------------
+
+    def schedule_fetches(self):
+
+        current = time.monotonic()
+
+        interval = (
+            NEWS_INTERVAL
+            if self.kind == "news"
+            else LIVE_POLL_SECONDS
+            if self.mode == "live"
+            else 86400
+        )
+
+        rows = sorted(
+            self.rows,
+            key=lambda row: (
+                bool(row["leased"]),
+                row["requested_at"]
+            ),
+            reverse=True
+        )
+
+        for row in rows:
+
+            symbol = row["symbol"]
+            request = row["requested_at"]
+
+            if symbol in self.jobs:
+                continue
+
+            urgent = (
+                (
+                    symbol in self.seen_request
+                    and request > self.seen_request[symbol]
+                )
+                or (
+                    symbol not in self.seen_request
+                    and (
+                        not row["nifty50"]
+                        or row["leased"]
+                    )
+                )
+            )
+
+            if (
+                not urgent
+                and current - self.last_fetch.get(
+                    symbol, -1e9
+                ) < interval
+            ):
+                continue
+
+            if (
+                self.kind == "stock"
+                and self.mode == "sim"
+                and symbol in self.cache
+            ):
+                continue
+
+            normal_count = sum(
+                not job[2]
+                for job in self.jobs.values()
+            )
+
+            urgent_count = sum(
+                job[2]
+                for job in self.jobs.values()
+            )
+
+            if urgent and urgent_count >= 2:
+                continue
+
+            if not urgent and normal_count >= 4:
+                continue
+
+            executor = (
+                self.priority
+                if urgent
+                else self.normal
+            )
+
+            future = executor.submit(
+                self.fetch_company,
+                row
+            )
+
+            self.jobs[symbol] = (
+                future,
+                request,
+                urgent
+            )
+
+    # --------------------------------------------------------
+    # 7. PROCESS COMPLETED FETCHES
+    # --------------------------------------------------------
+
+    def collect_fetches(self):
+
+        active_symbols = {
+            row["symbol"]
+            for row in self.rows
+        }
+
+        for symbol, job in list(self.jobs.items()):
+
+            future, request, urgent = job
+
+            if not future.done():
+                continue
+
+            del self.jobs[symbol]
+
+            self.last_fetch[symbol] = (
+                time.monotonic()
+            )
+
+            self.seen_request[symbol] = request
+
+            if symbol not in active_symbols:
+                continue
+
+            try:
+
+                result = future.result()
+
+                if self.kind == "news":
+
+                    self.enqueue(result)
+
+                    status = "FETCHED"
+
+                    detail = (
+                        str(len(result))
+                        + " RSS entries"
+                    )
+
+                elif self.mode == "live":
+
+                    with self.lock:
+
+                        old = self.cache.get(symbol)
+
+                        if (
+                            old
+                            and result["timestamp_quality"]
+                            == "fetch"
+                            and old["source"]
+                            == result["source"]
+                            and old["price"]
+                            == result["price"]
+                        ):
+
+                            result["event_id"] = (
+                                old["event_id"]
+                            )
+
+                            result["event_time"] = (
+                                old["event_time"]
+                            )
+
+                        elif (
+                            result["timestamp_quality"]
+                            == "fetch"
+                        ):
+
+                            result["event_id"] = stable(
+                                result["event_id"],
+                                result["fetched_at"]
+                            )
+
+                        self.cache[symbol] = result
+
+                    status = "LIVE_QUOTE"
+
+                    detail = (
+                        result["source"]
+                        + " | Observation: "
+                        + result["event_time"]
+                    )
+
+                else:
+
+                    with self.lock:
+
+                        if symbol not in self.cache:
+
+                            self.cache[symbol] = Simulator(
+                                result,
+                                int(
+                                    stable(
+                                        self.run_id,
+                                        symbol
+                                    )[:12],
+                                    16
+                                )
+                            )
+
+                    status = "SIMULATING"
+
+                    detail = (
+                        "Previous close: "
+                        + str(result["close"])
+                    )
+
+                self.fetched_companies.add(symbol)
+
+                self.status_buffer[symbol] = {
+                    "symbol": symbol,
+                    "status": status,
+                    "detail": detail
+                }
+
+            except Exception as error:
+
+                self.status_buffer[symbol] = {
+                    "symbol": symbol,
+                    "status": "UNAVAILABLE",
+                    "detail": type(error).__name__
+                }
+
+                LOG.warning(
+                    "%s fetch failed: %s",
+                    symbol,
+                    type(error).__name__
+                )
+
+    # --------------------------------------------------------
+    # 8. CONTROL / CLOCK EVENTS
+    # --------------------------------------------------------
+
+    def emit_clock(self):
+
+        timestamp = now().isoformat()
+
+        identity = stable(
+            self.run_id,
+            self.kind,
+            timestamp
+        )
+
+        self.enqueue([{
+            "kind": self.kind,
+            "symbol": "__CLOCK__",
+            "event_id": identity,
+            "article_id": identity,
+            "delivery_id": identity,
+            "event_time": timestamp,
+            "published_at": timestamp,
+            "fetched_at": timestamp,
+            "control": True,
+            "mode": self.mode
+        }])
+
+    # --------------------------------------------------------
+    # 9. PERSIST BUFFERED EVENTS IN AZURE
+    # --------------------------------------------------------
+
+    def persist_batch(self):
+
+        with self.lock:
+
+            batch = list(self.buffer)[:BATCH_SIZE]
+
+        if not batch:
+            return 0
+
+        # Do not remove buffered events until Delta commits.
+
+        self.outbox.put(
+            self.topic,
+            batch
+        )
+
+        with self.lock:
+
+            for _ in batch:
+
+                self.buffer.popleft()
+
+        self.persisted += len(batch)
+
+        # Preview only after successful persistence.
+
+        self.preview.offer(batch)
+
+        return len(batch)
+
+    # --------------------------------------------------------
+    # 10. PUBLISH DURABLE EVENTS
+    # --------------------------------------------------------
+
+    def publish_batch(self):
+
+        broker = self.connect_broker()
+
+        result = self.outbox.publish_once(
+            broker,
+            limit=BATCH_SIZE
+        )
+
+        self.acknowledged += result["acknowledged"]
+
+        self.failed += result["failed"]
+
+        return result
+
+    # --------------------------------------------------------
+    # 11. PERSIST PREVIEW AND PROVIDER STATUS
+    # --------------------------------------------------------
+
+    def flush_metadata(self):
+
+        try:
+
+            self.preview.flush()
+
+        except Exception as error:
+
+            LOG.warning(
+                "Preview flush failed: %s",
+                type(error).__name__
+            )
+
+        if self.status_buffer:
+
+            records = list(
+                self.status_buffer.values()
+            )
+
+            write_status(
+                self.spark,
+                self.mode,
+                self.kind,
+                records
+            )
+
+            self.status_buffer.clear()
+
+    # --------------------------------------------------------
+    # 12. AUTOMATIC PRODUCER EXECUTION
+    # --------------------------------------------------------
+
+    def run(self, duration_seconds=None):
+
+        started = time.perf_counter()
+
+        ticker_thread = None
+
+        last_sub = -1e9
+        last_clock = -1e9
+        last_flush = -1e9
+        last_metadata = -1e9
+
+        next_registry = 0
+
+        run_status = "SUCCESS"
+
+        try:
+
+            if self.kind == "stock":
+
+                ticker_thread = threading.Thread(
+                    target=self.ticker,
+                    daemon=True
+                )
+
+                ticker_thread.start()
+
+            while not self.stop.is_set():
+
+                current = time.monotonic()
+
+                if (
+                    duration_seconds is not None
+                    and time.perf_counter() - started
+                    >= duration_seconds
+                ):
+                    break
+
+                if (
+                    self.kind == "news"
+                    and current >= next_registry
+                ):
+
+                    try:
+
+                        nse_delta.refresh(self.spark)
+
+                    except Exception:
+
+                        LOG.exception(
+                            "Registry refresh failed"
+                        )
+
+                    next_registry = (
+                        current + REGISTRY_INTERVAL
+                    )
+
+                if (
+                    current - last_sub
+                    >= SUBSCRIPTION_INTERVAL
+                ):
+
+                    try:
+
+                        self.refresh_subscriptions()
+
+                    except Exception:
+
+                        LOG.exception(
+                            "Subscription refresh failed"
+                        )
+
+                    last_sub = time.monotonic()
+
+                self.collect_fetches()
+
+                self.schedule_fetches()
+
+                if (
+                    current - last_clock
+                    >= CLOCK_INTERVAL
+                ):
+
+                    self.emit_clock()
+
+                    last_clock = time.monotonic()
+
+                if (
+                    current - last_flush >= 2
+                    or len(self.buffer) >= BATCH_SIZE
+                ):
+
+                    self.persist_batch()
+
+                    try:
+
+                        self.publish_batch()
+
+                    except Exception:
+
+                        LOG.exception(
+                            "Broker unavailable; "
+                            "durable outbox retained"
+                        )
+
+                    last_flush = time.monotonic()
+
+                if current - last_metadata >= 5:
+
+                    self.flush_metadata()
+
+                    last_metadata = time.monotonic()
+
+                self.stop.wait(0.05)
+
+            if self.ticker_error is not None:
+
+                raise self.ticker_error
+
+        except Exception:
+
+            run_status = "FAILED"
+            raise
+
+        finally:
+
+            self.stop.set()
+
+            if ticker_thread is not None:
+
+                ticker_thread.join(timeout=5)
+
+            self.normal.shutdown(
+                wait=True,
+                cancel_futures=True
+            )
+
+            self.priority.shutdown(
+                wait=True,
+                cancel_futures=True
+            )
+
+            try:
+
+                self.collect_fetches()
+
+                # Persist all remaining buffered events.
+
+                while self.buffer:
+
+                    self.persist_batch()
+
+                # Bounded final delivery attempts.
+
+                for _ in range(10):
+
+                    result = self.publish_batch()
+
+                    if result["requested"] == 0:
+                        break
+
+                    if result["failed"] > 0:
+                        break
+
+                self.flush_metadata()
+
+            except Exception:
+
+                run_status = "FAILED"
+                LOG.exception("Final producer flush failed")
+                raise
+
+            finally:
+
+                if self.broker is not None:
+
+                    self.broker.close(timeout=5)
+
+                write_audit(
+                    self.spark,
+                    run_id=self.run_id,
+                    mode=self.mode,
+                    kind=self.kind,
+                    stage="automatic_producer",
+                    status=run_status,
+                    input_count=self.generated,
+                    output_count=self.acknowledged,
+                    pending_count=self.outbox.pending_count(),
+                    duration_ms=(
+                        time.perf_counter() - started
+                    ) * 1000,
+                    details={
+                        "persisted_attempts": self.persisted,
+                        "failed_deliveries": self.failed,
+                        "companies_fetched": len(
+                            self.fetched_companies
+                        ),
+                        "remaining_buffer": len(
+                            self.buffer
+                        )
+                    }
+                )
+
+        return {
+            "run_id": self.run_id,
+            "kind": self.kind,
+            "mode": self.mode,
+            "companies_fetched": len(
+                self.fetched_companies
+            ),
+            "generated": self.generated,
+            "persisted_attempts": self.persisted,
+            "acknowledged": self.acknowledged,
+            "failed_deliveries": self.failed,
+            "pending": self.outbox.pending_count(),
+            "remaining_buffer": len(self.buffer)
+        }
+
+
+============================================================
+fintel_v6/common/producer_state.py
+============================================================
+
+"""Persistent Azure provider status and producer audit."""
+
+import json
+import uuid
+import threading
+
+from pyspark.sql import functions as F
+from delta.tables import DeltaTable
+
+STATUS_TABLE = "fintel.metadata.provider_status"
+AUDIT_TABLE = "fintel.audit.producer_events"
+
+LOCK = threading.RLock()
+
+
+def write_status(spark, mode, kind, records):
+
+    if not records:
+        return 0
+
+    unique = {}
+
+    for record in records:
+
+        unique[record["symbol"]] = (
+            mode,
+            record["symbol"],
+            kind,
+            record["status"],
+            str(record.get("detail", ""))[:2000]
+        )
+
+    source = spark.createDataFrame(
+        list(unique.values()),
+        """
+        mode STRING,
+        symbol STRING,
+        kind STRING,
+        status STRING,
+        detail STRING
+        """
+    ).withColumn(
+        "updated_at",
+        F.current_timestamp()
+    )
+
+    with LOCK:
+
+        (
+            DeltaTable.forName(
+                spark, STATUS_TABLE
+            )
+            .alias("target")
+            .merge(
+                source.alias("source"),
+                """
+                target.mode = source.mode
+                AND target.symbol = source.symbol
+                AND target.kind = source.kind
+                """
+            )
+            .whenMatchedUpdateAll()
+            .whenNotMatchedInsertAll()
+            .execute()
+        )
+
+    return len(unique)
+
+
+def write_audit(
+    spark,
+    run_id,
+    mode,
+    kind,
+    stage,
+    status,
+    input_count=0,
+    output_count=0,
+    pending_count=0,
+    duration_ms=0.0,
+    details=None
+):
+
+    source = spark.createDataFrame(
+        [(
+            uuid.uuid4().hex,
+            str(run_id),
+            mode,
+            kind,
+            stage,
+            status,
+            int(input_count),
+            int(output_count),
+            int(pending_count),
+            float(duration_ms),
+            json.dumps(details or {}, default=str)
+        )],
+        """
+        audit_id STRING,
+        run_id STRING,
+        mode STRING,
+        kind STRING,
+        stage STRING,
+        status STRING,
+        input_count LONG,
+        output_count LONG,
+        pending_count LONG,
+        duration_ms DOUBLE,
+        details STRING
+        """
+    ).withColumn(
+        "recorded_at",
+        F.current_timestamp()
+    )
+
+    with LOCK:
+
+        source.write.mode("append").saveAsTable(
+            AUDIT_TABLE
+        )
+
+
+============================================================
+fintel_v6/common/providers.py
+============================================================
+"""Provider observations are not exchange trades. HTTP fallbacks are bounded."""
+import os, math, hashlib, json, logging, random
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
+import requests
+from .settings import now,IST,parse_time
+from .db import query,execute
+LOG=logging.getLogger(__name__)
+def stable(*parts):
+    return hashlib.sha256(json.dumps(parts,sort_keys=True,default=str).encode()).hexdigest()
+def yahoo(symbol,interval='1m',range_='1d'):
+    r=requests.get('https://query1.finance.yahoo.com/v8/finance/chart/'+quote(symbol+'.NS',safe=''),
+        params={'interval':interval,'range':range_},headers={'User-Agent':'Mozilla/5.0'},timeout=(2,4))
+    r.raise_for_status()
+    return r.json()['chart']['result'][0]
+def reference(symbol):
+    today=now().astimezone(IST).date()
+    cached=query('SELECT * FROM reference_prices WHERE symbol=%s',(symbol,))
+    if cached and cached[0]['fetched_at'].astimezone(IST).date()==today:
+        return cached[0]
+    j=yahoo(symbol,'1d','10d'); q=j['indicators']['quote'][0]
+    vals=[(datetime.fromtimestamp(t,IST).date(),float(o),float(c)) for t,o,c in zip(j['timestamp'],q['open'],q['close'])
+          if o and c and datetime.fromtimestamp(t,IST).date()<today]
+    if not vals: raise ValueError('No previous completed session')
+    d,o,c=vals[-1]; fetched=now()
+    execute("""INSERT INTO reference_prices VALUES(%s,%s,%s,%s,%s) ON CONFLICT(symbol)
+        DO UPDATE SET session_date=excluded.session_date,open=excluded.open,close=excluded.close,fetched_at=excluded.fetched_at""",(symbol,d,o,c,fetched))
+    return dict(symbol=symbol,session_date=d,open=o,close=c,fetched_at=fetched)
+def valid_price(p):
+    p=float(p)
+    if not math.isfinite(p) or p<=0: raise ValueError('invalid market price')
+    return p
+def observation(symbol,p,source,event_time=None,volume=None,volume_kind='unknown'):
+    t=now(); p=valid_price(p)
+    if event_time is not None:
+        event_time=parse_time(event_time)
+    # Missing provider timestamp: fetched time is explicitly a quote observation,
+    # never an exchange trade timestamp. Repeated same-price snapshots dedup.
+    identity=stable(symbol,source,event_time.isoformat() if event_time else None,p,volume)
+    return dict(kind='stock',symbol=symbol,event_id=identity,price=p,volume=volume,volume_kind=volume_kind,
+        event_time=(event_time or t).isoformat(),fetched_at=t.isoformat(),source=source,
+        timestamp_quality='provider' if event_time else 'fetch',mode='live',control=False)
+def indian(row):
+    key=os.getenv('INDIANAPI_KEY','')
+    if not key: raise ValueError('IndianAPI key absent')
+    r=requests.get(os.getenv('INDIANAPI_URL','https://stock.indianapi.in/stock'),
+        params={'name':row['name']},headers={'X-Api-Key':key},timeout=(2,3))
+    r.raise_for_status()
+    j=r.json()
+    return observation(row['symbol'],j['currentPrice']['NSE'],'IndianAPI')
+def yahoo_quote(row):
+    j=yahoo(row['symbol']); m=j['meta']
+    t=m.get('regularMarketTime')
+    return observation(row['symbol'],m['regularMarketPrice'],'Yahoo Finance',
+        datetime.fromtimestamp(t,timezone.utc).isoformat() if t else None)
+def economic(row):
+    ids={'RELIANCE':'13215','TCS':'8345','INFY':'10960','HDFCBANK':'9195','ICICIBANK':'9194','TATASTEEL':'12902','SBIN':'11984','ITC':'13554','SUNPHARMA':'9134','BHARTIARTL':'2718'}
+    ids.update(json.loads(os.getenv('ET_COMPANY_IDS','{}')))
+    endpoint=os.getenv('ET_COMPANY_URL','https://marketservices.indiatimes.com/marketservices/company')
+    if not endpoint or row['symbol'] not in ids: raise ValueError('ET mapping absent')
+    r=requests.get(endpoint,params={'companyid':ids[row['symbol']],'companytype':'equity'},
+        headers={'User-Agent':'Mozilla/5.0'},timeout=(2,3))
+    r.raise_for_status()
+    d=r.json()['nse']
+    # Do not assume timezone for arbitrary provider timestamp strings.
+    t=d.get('updatedDateTime')
+    try: t=parse_time(t).isoformat()
+    except (ValueError,TypeError): t=None
+    return observation(row['symbol'],d['current'],'Economic Times',t)
+def live_quote(row):
+    errors=[]
+    for fn in (indian,yahoo_quote,economic):
+        try: return fn(row)
+        except Exception as exc: errors.append(fn.__name__+':'+type(exc).__name__)
+    raise RuntimeError('; '.join(errors))
+class Simulator:
+    def __init__(self,ref,seed):
+        self.price=valid_price(ref['close'])
+        self.rng=random.Random(seed)
+        self.sigma=float(os.getenv('SIM_VOLATILITY','.35'))
+        self.drift=max(-.3,min(.3,math.log(ref['close']/ref['open'])))
+    def next(self,symbol,run,seq,t):
+        # dt in trading years, 0.1 s. Optional accelerated demo volatility.
+        dt=.1/(252*375*60)
+        self.price*=math.exp((self.drift-.5*self.sigma**2)*dt+self.sigma*math.sqrt(dt)*self.rng.gauss(0,1))
+        return dict(kind='stock',symbol=symbol,event_id=stable(run,symbol,seq),price=round(self.price,4),
+            volume=self.rng.randint(1,1000),volume_kind='trade',event_time=t.isoformat(),fetched_at=t.isoformat(),
+            source='GBM simulated',timestamp_quality='simulated',mode='sim',control=False)
+
+
+============================================================
+fintel_v6/common/providers_delta.py
+============================================================
+
+"""Azure Delta-backed reference price cache."""
+
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from pyspark.sql import functions as F
+from delta.tables import DeltaTable
+
+from .providers import yahoo, valid_price
+
+REFERENCE_TABLE = "fintel.metadata.reference_prices"
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def reference(spark, symbol, force=False):
+    """Retrieve previous completed session open and close."""
+
+    today = datetime.now(IST).date()
+
+    cached = (
+        spark.table(REFERENCE_TABLE)
+        .filter(F.col("symbol") == symbol)
+        .filter(
+            F.to_date(
+                F.from_utc_timestamp(
+                    "fetched_at", "Asia/Kolkata"
+                )
+            ) == F.lit(today)
+        )
+        .orderBy(F.desc("fetched_at"))
+        .first()
+    )
+
+    if cached is not None and not force:
+        return cached.asDict()
+
+    # Reuse original Yahoo Finance provider function.
+
+    data = yahoo(symbol, "1d", "10d")
+
+    quotes = data["indicators"]["quote"][0]
+
+    values = []
+
+    for timestamp, opening, closing in zip(
+        data["timestamp"],
+        quotes["open"],
+        quotes["close"]
+    ):
+
+        session_date = datetime.fromtimestamp(
+            timestamp, IST
+        ).date()
+
+        if session_date >= today:
+            continue
+
+        try:
+            opening = valid_price(opening)
+            closing = valid_price(closing)
+        except (ValueError, TypeError):
+            continue
+
+        values.append((
+            session_date,
+            opening,
+            closing
+        ))
+
+    if not values:
+        raise ValueError(
+            "No previous completed trading session"
+        )
+
+    session_date, opening, closing = max(
+        values,
+        key=lambda row: row[0]
+    )
+
+    fetched_at = datetime.now(timezone.utc)
+
+    source = spark.createDataFrame(
+        [(
+            symbol,
+            session_date,
+            opening,
+            closing,
+            fetched_at
+        )],
+        """
+        symbol STRING,
+        session_date DATE,
+        open DOUBLE,
+        close DOUBLE,
+        fetched_at TIMESTAMP
+        """
+    )
+
+    (
+        DeltaTable.forName(spark, REFERENCE_TABLE)
+        .alias("target")
+        .merge(
+            source.alias("source"),
+            "target.symbol = source.symbol"
+        )
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute()
+    )
+
+    return {
+        "symbol": symbol,
+        "session_date": session_date,
+        "open": opening,
+        "close": closing,
+        "fetched_at": fetched_at
+    }
+
+
+============================================================
+fintel_v6/common/settings.py
+============================================================
+import os
+import logging
+from pathlib import Path
+from datetime import datetime, time, timezone
+from zoneinfo import ZoneInfo
+from dotenv import load_dotenv
+
+ROOT=Path(__file__).resolve().parents[2]
+load_dotenv(ROOT/'.env.v6')
+def flag(key,default=False):
+    return os.getenv(key,str(default)).strip().lower() in ('1','true','yes','on')
+LIVE=flag('LIVE_TICK')
+MODE='live' if LIVE else 'sim'
+IST=ZoneInfo('Asia/Kolkata')
+DATA=Path(os.getenv('FINTEL_V6_DATA','/Volumes/fintel/metadata/checkpoints/fintel_v6')).resolve()/MODE
+DATA.mkdir(parents=True,exist_ok=True)
+BROKER=os.getenv('KAFKA_BROKER','')
+# Exact spec names for live; isolated simulation topics.
+STOCK_TOPIC='market-ticks' if LIVE else 'market-ticks-sim'
+NEWS_TOPIC='raw-news-events' if LIVE else 'raw-news-events-sim'
+SCHEMA='fintel_v6_'+MODE
+DSN=os.getenv('DATABASE_URL','')
+RUN=os.getenv('FINTEL_RUN_ID','manual')
+PARTITIONS=int(os.getenv('KAFKA_PARTITIONS','3'))
+ACTIVE_LIMIT=int(os.getenv('ACTIVE_LIMIT','55'))
+NEWS_INTERVAL=600
+TICK_INTERVAL=.1
+SILVER_LIMIT_MS=2000
+def now():
+    return datetime.now(timezone.utc)
+def parse_time(value):
+    t=datetime.fromisoformat(str(value).replace('Z','+00:00'))
+    if t.tzinfo is None: raise ValueError('timezone required')
+    return t.astimezone(timezone.utc)
+def session_open(t):
+    t=t.astimezone(IST)
+    return t.weekday()<5 and t.date().isoformat() not in os.getenv('NSE_HOLIDAYS','').split(',') and time(9,15)<=t.time()<time(15,30)
+def log_setup():
+    class Formatter(logging.Formatter):
+        def formatTime(self,record,datefmt=None):
+            return datetime.fromtimestamp(record.created,IST).isoformat(timespec='milliseconds')
+    h=logging.StreamHandler()
+    h.setFormatter(Formatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
+    logging.basicConfig(level=logging.INFO,handlers=[h],force=True)
+
+CATALOG=os.getenv('FINTEL_CATALOG','fintel')
+def table_name(path):
+    path=Path(path)
+    return f"{CATALOG}.{path.parent.name}.{MODE}_{path.name}"
+def kafka_options(spark=False):
+    protocol=os.getenv('KAFKA_SECURITY_PROTOCOL','SASL_SSL')
+    mechanism=os.getenv('KAFKA_SASL_MECHANISM','PLAIN')
+    user=os.getenv('KAFKA_USERNAME','')
+    password=os.getenv('KAFKA_PASSWORD','')
+    if spark:
+        import json
+        opts={'kafka.security.protocol':protocol}
+        if protocol.startswith('SASL'):
+            opts.update({'kafka.sasl.mechanism':mechanism,'kafka.sasl.jaas.config':'kafkashaded.org.apache.kafka.common.security.plain.PlainLoginModule required username='+json.dumps(user)+' password='+json.dumps(password)+';'})
+        return opts
+    opts={'security_protocol':protocol}
+    if protocol.startswith('SASL'): opts.update(sasl_mechanism=mechanism,sasl_plain_username=user,sasl_plain_password=password)
+    return opts
+
+
+============================================================
+fintel_v6/common/spark.py
+============================================================
+import os,uuid
+from pyspark.sql import SparkSession
+from .settings import DATA,table_name
+
+def session():
+    s=SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+    s.conf.set('spark.sql.session.timeZone','UTC')
+    s.conf.set('spark.sql.shuffle.partitions',os.getenv('SPARK_SHUFFLE_PARTITIONS','4'))
+    return s
+
+def ensure(s,path,schema):
+    if not s.catalog.tableExists(table_name(path)):
+        s.createDataFrame([],schema).write.format('delta').mode('ignore').saveAsTable(table_name(path))
+
+def lineage(name):
+    p=DATA/'checkpoints'/name/'fintel-lineage'
+    p.parent.mkdir(parents=True,exist_ok=True)
+    if not p.exists(): p.write_text(uuid.uuid4().hex)
+    return p.read_text().strip()
+
+def delta_sink(df,name,path,trigger=None):
+    return (df.writeStream.format('delta').queryName(name).outputMode('append')
+        .option('checkpointLocation',str(DATA/'checkpoints'/name))
+        .trigger(availableNow=True).toTable(table_name(path)))
+
+
+============================================================
+fintel_v6/dashboard.py
+============================================================
+"""FinTel production dashboard. Preview and processed results are never conflated."""
+import sys,time,os
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import streamlit as st
+from fintel_v6.common.db import query
+from fintel_v6.common.nse import subscribe,renew
+from fintel_v6.common.settings import MODE,IST,now,flag,ACTIVE_LIMIT
+
+st.set_page_config(page_title='FinTel | Market intelligence',layout='wide')
+st.markdown("""<style>.block-container{padding-top:1.4rem;max-width:1600px}
+[data-testid="stMetric"]{border:1px solid #dbe4ee;padding:12px;border-radius:8px}
+[data-testid="stMetricLabel"]{font-size:14px} h1{font-size:1.8rem} h2{font-size:1.25rem}</style>""",unsafe_allow_html=True)
+@st.cache_data(ttl=120,show_spinner=False,max_entries=128)
+def registry(q):
+    pat='%'+q.strip()+'%'
+    return query("""SELECT symbol,name FROM securities WHERE listed AND (symbol ILIKE %s OR name ILIKE %s)
+        ORDER BY (upper(symbol)=upper(%s)) DESC,nifty50 DESC,symbol LIMIT 25""",(pat,pat,q.strip()))
+@st.cache_data(ttl=2,show_spinner=False,max_entries=128)
+def cached(sql,args=()): return query(sql,args)
+def frame(rows):
+    df=pd.DataFrame(rows)
+    for c in df.columns:
+        if c.endswith('_at') or c.endswith('_time') or c in ('window_start','window_end','bar_end','sample_at'):
+            if not df.empty: df[c]=pd.to_datetime(df[c],utc=True,errors='coerce').dt.tz_convert(IST)
+    return df
+def table(rows):
+    df=rows if isinstance(rows,pd.DataFrame) else frame(rows)
+    st.dataframe(df,hide_index=True,width='stretch',column_config={'url':st.column_config.LinkColumn('Article',display_text='Open article')} if 'url' in df else None)
+def fmt(v):
+    return v.astimezone(IST).strftime('%d %b %H:%M:%S IST') if v is not None else '—'
+def price(v):
+    return f'₹{v:,.4f}' if v is not None else '—'
+def chart_style(fig,h,key):
+    fig.update_layout(height=h,template='plotly_white',uirevision=key,margin=dict(l=12,r=12,t=15,b=20),hovermode='x unified')
+    return fig
+st.title('FinTel | Market intelligence')
+st.caption(('SIMULATION · GBM synthetic prices, not actual trades' if MODE=='sim' else 'LIVE · provider observations')+' · IST')
+if flag('V6_PREVIEW_ONLY'): st.warning('Diagnostic preview only: Silver and Gold are not running.')
+elif flag('V6_REPLAY_ONLY'): st.info('Backlog recovery only: new producers are stopped.')
+q=st.text_input('Search any NSE-listed equity',placeholder='RELIANCE, TCS, SUZLON…')
+if 'symbol' not in st.session_state: st.session_state.symbol='RELIANCE'
+if q.strip():
+    matches=registry(q)
+    exact=[r for r in matches if r['symbol'].casefold()==q.strip().casefold()]
+    if exact: chosen=exact[0]['symbol']
+    elif matches:
+        labels={r['symbol']:r['symbol']+' · '+r['name'] for r in matches}
+        chosen=st.selectbox('Matching securities',list(labels),format_func=labels.get,index=None,placeholder='Select company')
+    else: chosen=None; st.info('No matching listed equity.')
+    if chosen and st.session_state.get('activated')!=chosen:
+        subscribe(chosen); st.session_state.symbol=chosen; st.session_state.activated=chosen
+        st.session_state.search_started=now(); st.session_state.last_renew=time.monotonic()
+symbol=st.session_state.symbol
+def keepalive():
+    if time.monotonic()-st.session_state.get('last_renew',-1e9)>120:
+        renew(symbol); st.session_state.last_renew=time.monotonic()
+def status_line():
+    r=cached('SELECT run_id,status,started_at,completed_at FROM pipeline_runs ORDER BY started_at DESC LIMIT 1')
+    st.caption('Last refreshed: '+fmt(now())+(' · Run: '+r[0]['status'] if r else ' · No run recorded'))
+def prices():
+    return cached("""SELECT sample_at,price,event_time FROM preview_market_samples
+        WHERE symbol=%s AND sample_at>=now()-interval '15 minutes' ORDER BY sample_at LIMIT 1200""",(symbol,))
+def processed_prices():
+    return cached("""SELECT sample_at,price,event_time FROM (SELECT sample_at,price,event_time FROM market_samples
+        WHERE symbol=%s ORDER BY sample_at DESC LIMIT 600) p ORDER BY sample_at""",(symbol,))
+def discovery(all_symbols=False):
+    where='' if all_symbols else 'AND p.symbol=%s'
+    return cached("""SELECT p.symbol,p.headline,p.publisher,p.url,p.published_at,p.source_status,p.discovered_at
+        FROM preview_news p WHERE NOT EXISTS(SELECT 1 FROM news n WHERE n.symbol=p.symbol AND n.article_id=p.article_id)
+        """+where+""" ORDER BY p.published_at DESC LIMIT 100""",() if all_symbols else (symbol,))
+def classified(all_symbols=False):
+    where='' if all_symbols else 'WHERE n.symbol=%s'
+    return cached("""SELECT n.symbol,n.headline,n.publisher,n.url,n.published_at,n.sentiment,round(n.score::numeric,3) AS score,n.available_at
+        FROM news n """+where+""" ORDER BY n.published_at DESC LIMIT 100""",() if all_symbols else (symbol,))
+page=st.radio('Navigation',['Dashboard','Analytics','Audit'],horizontal=True,label_visibility='collapsed')
+@st.fragment(run_every='2s')
+def overview():
+    keepalive(); status_line()
+    summary=cached("""WITH active AS (SELECT s.symbol FROM securities s JOIN subscriptions t USING(symbol)
+        WHERE s.listed AND t.active AND (s.nifty50 OR t.lease_until>now()) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(max(50,ACTIVE_LIMIT))+"""),
+        recent AS (SELECT n.* FROM news n JOIN active a USING(symbol) WHERE n.published_at>=now()-interval '24 hours')
+        SELECT (SELECT count(*) FROM active) AS companies,
+        (SELECT count(DISTINCT p.symbol) FROM preview_market_samples p JOIN active a USING(symbol) WHERE p.sample_at>=now()-interval '30 seconds') AS fresh,
+        count(*) FILTER(WHERE sentiment='positive') AS positive,count(*) FILTER(WHERE sentiment='negative') AS negative,
+        count(*) FILTER(WHERE sentiment='neutral') AS neutral FROM recent""")[0]
+    c=st.columns(5)
+    for col,k,label in zip(c,('companies','fresh','positive','negative','neutral'),('Monitored companies','Fresh producer quotes','Positive news · 24h','Negative news · 24h','Neutral news · 24h')):
+        col.metric(label,summary[k])
+    st.subheader(symbol+' · Market movement')
+    live=frame(prices()); processed=frame(processed_prices())
+    ref=cached('SELECT close FROM reference_prices WHERE symbol=%s',(symbol,))
+    current=live.iloc[-1] if not live.empty else None
+    last=processed.iloc[-1] if not processed.empty else None
+    close=ref[0]['close'] if ref else None
+    c=st.columns(4)
+    c[0].metric('Incoming price',price(float(current.price)) if current is not None else 'Pending')
+    c[1].metric('Previous close',price(close))
+    c[2].metric('Change vs close',f'{100*(float(current.price)/close-1):+.3f}%' if current is not None and close else '—')
+    c[3].metric('Processed price',price(float(last.price)) if last is not None else 'Pending')
+    if current is not None:
+        st.caption('Incoming observation: '+fmt(current.event_time.to_pydatetime())+' · Producer sample, not Gold')
+        requested=st.session_state.get('search_started')
+        if requested and current.event_time.to_pydatetime()>=requested:
+            first=cached('SELECT min(event_time) AS t FROM preview_market_samples WHERE symbol=%s AND event_time>=%s',(symbol,requested))[0]['t']
+            if first: st.caption(f'First retained incoming sample after search: {max(0,(first-requested).total_seconds()):.1f}s (sample time, not browser delivery)')
+    if last is not None: st.caption('Last processed observation: '+fmt(last.event_time.to_pydatetime()))
+    if not live.empty or not processed.empty:
+        fig=go.Figure()
+        if not live.empty: fig.add_trace(go.Scatter(x=live.sample_at,y=live.price,name='Incoming GBM / provider',mode='lines'))
+        if not processed.empty:
+            p=processed[processed.sample_at>=pd.Timestamp(now())-pd.Timedelta(minutes=15)]
+            if not p.empty: fig.add_trace(go.Scatter(x=p.sample_at,y=p.price,name='Processed Silver price',mode='lines'))
+            elif live.empty: fig.add_trace(go.Scatter(x=processed.sample_at,y=processed.price,name='Historical processed price',mode='lines+markers'))
+        fig.update_yaxes(tickformat='.4f')
+        st.plotly_chart(chart_style(fig,290,symbol),width='stretch',key='overview-price')
+    else: st.info('Awaiting a provider observation for this company.')
+    st.subheader('Company and news overview')
+    table(cached("""WITH a AS (SELECT s.symbol,s.name,s.nifty50 FROM securities s JOIN subscriptions t USING(symbol)
+        WHERE s.listed AND t.active AND (s.nifty50 OR t.lease_until>now()) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(max(50,ACTIVE_LIMIT))+"""),
+        counts AS (SELECT symbol,count(*) FILTER(WHERE sentiment='positive') AS positive,
+        count(*) FILTER(WHERE sentiment='negative') AS negative,count(*) FILTER(WHERE sentiment='neutral') AS neutral
+        FROM news WHERE published_at>=now()-interval '24 hours' GROUP BY symbol)
+        SELECT a.symbol,a.name,a.nifty50,p.price AS incoming_price,m.price AS processed_price,
+        coalesce(c.positive,0) AS positive,coalesce(c.negative,0) AS negative,coalesce(c.neutral,0) AS neutral,
+        n.headline,n.sentiment,n.url,n.published_at FROM a
+        LEFT JOIN counts c USING(symbol) LEFT JOIN latest_market m USING(symbol)
+        LEFT JOIN LATERAL(SELECT price FROM preview_market_samples WHERE symbol=a.symbol ORDER BY sample_at DESC LIMIT 1)p ON true
+        LEFT JOIN LATERAL(SELECT headline,sentiment,url,published_at FROM news WHERE symbol=a.symbol ORDER BY published_at DESC LIMIT 1)n ON true
+        ORDER BY a.nifty50 DESC,a.symbol"""))
+    st.subheader('Latest classified news · all companies')
+    rows=classified(True)
+    if rows: table(rows)
+    else: st.info('No classified news committed yet.')
+    st.subheader('Discovered news · awaiting classification')
+    rows=discovery(True)
+    if rows:
+        st.caption('Unverified-source links are discovery only, not approved news or sentiment. Social sources remain blocked.')
+        table(rows)
+    else: st.caption('No pending discovery records.')
+@st.fragment(run_every='3s')
+def analytics(hours):
+    keepalive(); status_line()
+    st.subheader(symbol+' · Price and news sentiment')
+    stock=frame(cached("""SELECT bar_end,close FROM market_bars WHERE symbol=%s
+        AND bar_end>=now()-(%s*interval '1 hour') ORDER BY bar_end LIMIT 20000""",(symbol,hours)))
+    live=frame(prices())
+    articles=frame(cached("""SELECT n.headline,n.publisher,n.url,n.published_at,n.available_at,n.sentiment,n.score,
+        p.close AS preceding_processed_price,p.bar_end AS price_time
+        FROM news n LEFT JOIN LATERAL(SELECT close,bar_end FROM market_bars
+        WHERE symbol=n.symbol AND bar_end<=n.published_at ORDER BY bar_end DESC LIMIT 1)p ON true
+        WHERE n.symbol=%s AND n.published_at>=now()-(%s*interval '1 hour')
+        ORDER BY n.published_at DESC LIMIT 500""",(symbol,hours)))
+    if not stock.empty or not live.empty or not articles.empty:
+        fig=make_subplots(specs=[[{'secondary_y':True}]])
+        if not live.empty: fig.add_trace(go.Scatter(x=live.sample_at,y=live.price,name='Incoming price',mode='lines'),secondary_y=False)
+        if not stock.empty: fig.add_trace(go.Scatter(x=stock.bar_end,y=stock.close,name='Processed minute close',mode='lines'),secondary_y=False)
+        if not articles.empty:
+            colors=articles.sentiment.map({'positive':'#16816b','negative':'#b91c1c','neutral':'#64748b'})
+            fig.add_trace(go.Scatter(x=articles.published_at,y=articles.score,text=articles.headline,mode='markers',name='Classified news',marker=dict(color=colors,size=10)),secondary_y=True)
+        fig.update_yaxes(title='Price (INR)',secondary_y=False); fig.update_yaxes(title='Sentiment',range=[-1,1],secondary_y=True)
+        st.plotly_chart(chart_style(fig,360,symbol+str(hours)),width='stretch',key='price-news')
+    else: st.info('No price or classified news in the selected interval.')
+    st.subheader('Finalized Gold correlation · 5 min / 1 min slide / 10 min watermark')
+    gold=frame(cached("""SELECT s.window_start,s.window_end,s.close,s.tick_count,s.volume,s.volatility,
+        j.news_count,j.avg_sentiment,j.positive_count,j.negative_count,j.neutral_count,j.price_change_pct
+        FROM gold_stock s LEFT JOIN gold_join j USING(symbol,window_start)
+        WHERE s.symbol=%s AND s.window_end>=now()-(%s*interval '1 hour') ORDER BY s.window_start LIMIT 10000""",(symbol,hours)))
+    if not gold.empty:
+        fig=make_subplots(specs=[[{'secondary_y':True}]])
+        fig.add_trace(go.Scatter(x=gold.window_end,y=gold.close,name='Gold close',mode='lines+markers'),secondary_y=False)
+        if gold.avg_sentiment.notna().any():
+            fig.add_trace(go.Scatter(x=gold.window_end,y=gold.avg_sentiment,name='Gold mean sentiment',mode='lines+markers',connectgaps=False),secondary_y=True)
+        else: st.caption('Stock windows finalized, but no qualifying overlapping news windows. Missing sentiment is not neutral.')
+        fig.update_yaxes(title='Gold close (INR)',secondary_y=False); fig.update_yaxes(title='Gold sentiment',range=[-1,1],secondary_y=True)
+        st.plotly_chart(chart_style(fig,300,'gold-'+symbol+str(hours)),width='stretch',key='gold-chart')
+        table(gold.iloc[::-1])
+    else: st.info('No finalized Gold windows for this interval. Gold requires event-time watermark progress.')
+    if MODE=='sim': st.caption('Simulated price and real news correlation is descriptive, not evidence of market impact.')
+    st.subheader('Classified news · sentiment, price and article link')
+    if not articles.empty: table(articles)
+    else: st.info('No classified news in this period. Historical discovery may precede the current price session.')
+    pending=discovery()
+    if pending:
+        st.subheader('Other discovered articles · not classified'); table(pending)
+@st.fragment(run_every='5s')
+def audit():
+    status_line()
+    r=cached('SELECT run_id FROM pipeline_runs ORDER BY started_at DESC LIMIT 1')
+    if not r: st.info('No run recorded.'); return
+    run=r[0]['run_id']
+    sums=cached("""SELECT coalesce(sum(input_count) FILTER(WHERE stage='bronze_stock'),0) AS bronze_ticks,
+        coalesce(sum(input_count) FILTER(WHERE stage='silver_stock'),0) AS silver_input,
+        coalesce(sum(input_count) FILTER(WHERE stage='silver_news'),0) AS news_input,
+        coalesce(sum((details->>'canonical')::bigint) FILTER(WHERE stage='silver_news'),0) AS canonical,
+        count(*) FILTER(WHERE status='FAILED') AS failed FROM batch_audit WHERE run_id=%s""",(run,))[0]
+    c=st.columns(5)
+    for col,k,label in zip(c,sums,('Bronze tick inputs','Silver tick inputs','Silver news inputs','Canonical news','Failed attempts')): col.metric(label,int(sums[k]))
+    st.caption('Current run inputs; counts may include control records and retries. Producer reporting periods are not processing latency.')
+    st.subheader('Streaming performance · current run')
+    table(cached("""SELECT stage,count(*) AS batches,round(avg(duration_ms)::numeric,1) AS mean_ms,
+        round(percentile_cont(.95) WITHIN GROUP (ORDER BY duration_ms)::numeric,1) AS p95_ms,
+        round(max(duration_ms)::numeric,1) AS max_ms,count(*) FILTER(WHERE duration_ms>=2000 AND stage IN ('silver_stock','silver_news_trigger')) AS silver_over_2s,
+        sum(input_count) AS input_records,sum(output_count) AS output_records
+        FROM batch_audit WHERE run_id=%s AND stage NOT LIKE 'producer_%%' GROUP BY stage ORDER BY stage""",(run,)))
+    st.subheader('Pipeline attempts · current run')
+    table(cached("""SELECT audit_id,run_id,query_id,batch_id,stage,status,input_count,output_count,exact_duplicates,
+        semantic_duplicates,rejected_count,late_records,watermark_dropped,started_at,completed_at,duration_ms,details
+        FROM batch_audit WHERE run_id=%s ORDER BY audit_id DESC LIMIT 300""",(run,)))
+try:
+    if page=='Dashboard': overview()
+    elif page=='Analytics':
+        hours=st.radio('Time range',[1,4,24,168],format_func=lambda h:str(h)+' hours',horizontal=True,index=3)
+        analytics(hours)
+    else: audit()
+except Exception as exc:
+    st.error('Data query failed: '+type(exc).__name__+' — see server logs')
+    import logging
+    logging.exception('Dashboard data query')
+
+
+============================================================
+fintel_v6/engine.py
+============================================================
+from .common.spark import session
+from .bronze import job as bronze
+from .silver import stock,news
+from .gold import job as gold,serving
+from .audit.progress import Progress
+
+def start_all(s=None, include_serving=True):
+    s=s or session()
+    listener=Progress(); s.streams.addListener(listener)
+    queries=[]
+    try:
+        queries.append(bronze.start(s,'stock'))
+        queries.append(bronze.start(s,'news'))
+        queries.extend(stock.start(s))
+        queries.append(news.start(s))
+        queries.extend(gold.start(s))
+        if include_serving: queries.extend(serving.all_queries(s))
+        return queries
+    except Exception:
+        for q in reversed(queries): q.stop()
+        s.streams.removeListener(listener)
+        raise
+
+
+============================================================
+fintel_v6/gold/__init__.py
+============================================================
+
+
+============================================================
+fintel_v6/gold/job.py
+============================================================
+from ..common.settings import table_name
+"""Two independent watermarked window aggregations, then a true stream-stream join.
+Avoid raw tick x article multiplication, which biases counts and sentiment.
+"""
+from pyspark.sql import functions as F
+from ..common.settings import DATA
+from ..common.spark import ensure,delta_sink
+def market_windows(stream):
+    return (stream.withWatermark('event_time','10 minutes')
+        .groupBy('symbol',F.window('event_time','5 minutes','1 minute').alias('w'))
+        .agg(F.min_by('price','event_time').alias('open'),F.max_by('price','event_time').alias('close'),
+             F.max('price').alias('high'),F.min('price').alias('low'),F.count('price').alias('tick_count'),
+             F.sum(F.when(F.col('volume_kind')=='trade',F.col('volume'))).alias('volume'),
+             F.stddev_pop('price').alias('volatility'))
+        .select('symbol',F.col('w.start').alias('window_start'),F.col('w.end').alias('window_end'),
+            'open','high','low','close','tick_count','volume','volatility'))
+def news_windows(stream):
+    # Historical discovery/backfill is preserved in Silver/serving, not injected into live windows.
+    d=stream.where("outcome='CLOCK' OR (outcome='CANONICAL' AND NOT historical)")
+    return (d.withWatermark('published_at','10 minutes')
+        .groupBy('symbol',F.window('published_at','5 minutes','1 minute').alias('w'))
+        .agg(F.count('score').alias('news_count'),F.avg('score').alias('avg_sentiment'),
+             *[F.sum(F.when(F.col('sentiment')==label,1).otherwise(0)).cast('long').alias(label+'_count') for label in ('positive','negative','neutral')])
+        .select('symbol',F.col('w.start').alias('window_start'),F.col('w.end').alias('window_end'),
+            'news_count','avg_sentiment','positive_count','negative_count','neutral_count'))
+def joined(stock,news):
+    a=stock.withWatermark('window_end','10 minutes').alias('s')
+    b=news.withWatermark('window_end','10 minutes').alias('n')
+    # Both inputs are streaming Delta sources. Equality includes event-time
+    # watermark columns so Spark can evict the join state.
+    return (a.join(b,(F.col('s.symbol')==F.col('n.symbol'))&(F.col('s.window_start')==F.col('n.window_start'))&
+             (F.col('s.window_end')==F.col('n.window_end')),'inner')
+        .select('s.*','n.news_count','n.avg_sentiment','n.positive_count','n.negative_count','n.neutral_count')
+        .withColumn('price_change_pct',F.when(F.col('open')>0,100*(F.col('close')/F.col('open')-1))))
+def start(s):
+    stock=market_windows(s.readStream.format('delta').table(table_name(DATA/'silver'/'stock')))
+    news=news_windows(s.readStream.format('delta').table(table_name(DATA/'silver'/'news')))
+    sp=DATA/'gold'/'stock'; np=DATA/'gold'/'news'; jp=DATA/'gold'/'joined'
+    ensure(s,sp,stock.schema); ensure(s,np,news.schema)
+    result=[delta_sink(stock,'gold_stock',sp,'5 seconds'),delta_sink(news,'gold_news',np,'5 seconds')]
+    join=joined(s.readStream.format('delta').table(table_name(sp)),s.readStream.format('delta').table(table_name(np)))
+    ensure(s,jp,join.schema)
+    result.append(delta_sink(join,'gold_join',jp,'5 seconds'))
+    return result
+
+
+============================================================
+fintel_v6/gold/serving.py
+============================================================
+from ..common.settings import table_name
+"""Idempotent PostgreSQL projection of committed Delta batches.
+A disconnected database leaves the streaming checkpoint uncommitted; the
+supervisor restarts the engine and retries. Gold Delta remains authoritative.
+"""
+import logging,time,os
+from datetime import timezone
+from pyspark.sql import functions as F, Row
+from ..common.settings import DATA,now,MODE
+from ..common.db import connect
+from ..common.spark import lineage
+from ..audit.log import record
+LOG=logging.getLogger(__name__)
+def timestamp(t):
+    return t.astimezone(timezone.utc) if t is not None else None
+def tup(row,cols):
+    d=row.asDict() if hasattr(row,'asDict') else row
+    return tuple(timestamp(d[k]) if hasattr(d[k],'tzinfo') else d[k] for k in cols)
+def bulk(c,table,cols,rows,keys):
+    if not rows: return
+    updates=','.join(k+'=excluded.'+k for k in cols if k not in keys)
+    with c.cursor() as cur:
+        cur.executemany('INSERT INTO '+table+' ('+','.join(cols)+') VALUES ('+','.join(['%s']*len(cols))+') ON CONFLICT ('+','.join(keys)+') DO UPDATE SET '+updates,rows)
+def start(s,name,source,handler):
+    qid=lineage(name)
+    def process(batch,bid):
+        started=now(); perf=time.perf_counter()
+        try:
+            with connect() as c:
+                lock=c.execute('INSERT INTO serving_commits(query_id,batch_id) VALUES(%s,%s) ON CONFLICT DO NOTHING',(qid,bid))
+                if not lock.rowcount: return
+                output=handler(c,batch)
+            record(name,qid,bid,started,perf,output_count=output)
+        except Exception as exc:
+            record(name,qid,bid,started,perf,status='FAILED',error=type(exc).__name__)
+            raise
+    return (s.readStream.format('delta').table(table_name(source)).writeStream.queryName(name)
+        .foreachBatch(process).outputMode('append').option('checkpointLocation',str(DATA/'checkpoints'/name))
+        .trigger(processingTime=os.getenv('SERVING_TRIGGER','2')+' seconds').start())
+def stock(c,batch):
+    df=batch.where('NOT control').withColumn('bar',F.window('event_time','1 minute'))
+    # A single aggregation for latest quote and minute chart OHLC. No tick-by-tick SQL writes.
+    rows=(df.groupBy('symbol','bar')
+        .agg(F.min_by('price','event_time').alias('open'),F.max_by('price','event_time').alias('close'),
+             F.min('price').alias('low'),F.max('price').alias('high'),F.count('*').alias('tick_count'),
+             F.min('event_time').alias('first_event_time'),F.max('event_time').alias('last_event_time'),
+             F.sum(F.when(F.col('volume_kind')=='trade',F.col('volume'))).alias('volume'),
+             F.max_by(F.struct('event_id','event_time','fetched_at','price','source','volume','mode'),'event_time').alias('last'))
+        .collect())
+    with c.cursor() as cur:
+        cur.executemany("""INSERT INTO market_bars(symbol,bar_start,bar_end,open,high,low,close,tick_count,volume,first_event_time,last_event_time) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT(symbol,bar_start) DO UPDATE SET high=greatest(market_bars.high,excluded.high),
+            low=least(market_bars.low,excluded.low),
+            open=CASE WHEN market_bars.first_event_time IS NULL OR excluded.first_event_time<market_bars.first_event_time THEN excluded.open ELSE market_bars.open END,
+            close=CASE WHEN market_bars.last_event_time IS NULL OR excluded.last_event_time>=market_bars.last_event_time THEN excluded.close ELSE market_bars.close END,
+            first_event_time=least(market_bars.first_event_time,excluded.first_event_time),last_event_time=greatest(market_bars.last_event_time,excluded.last_event_time),
+            tick_count=market_bars.tick_count+excluded.tick_count,
+            volume=CASE WHEN market_bars.volume IS NULL AND excluded.volume IS NULL THEN NULL
+                ELSE coalesce(market_bars.volume,0)+coalesce(excluded.volume,0) END""",
+            [(r.symbol,timestamp(r.bar.start),timestamp(r.bar.end),r.open,r.high,r.low,r.close,r.tick_count,r.volume,timestamp(r.first_event_time),timestamp(r.last_event_time)) for r in rows])
+        cur.executemany("""INSERT INTO latest_market(symbol,event_id,event_time,fetched_at,price,volume,source,mode)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(symbol) DO UPDATE SET event_id=excluded.event_id,
+            event_time=excluded.event_time,fetched_at=excluded.fetched_at,price=excluded.price,volume=excluded.volume,
+            source=excluded.source,mode=excluded.mode WHERE excluded.event_time>=latest_market.event_time""",
+            [(r.symbol,r.last.event_id,timestamp(r.last.event_time),timestamp(r.last.fetched_at),r.last.price,r.last.volume,r.last.source,r.last.mode) for r in rows])
+        # Sample the latest observation of each symbol in this microbatch.
+        cur.executemany("""INSERT INTO market_samples VALUES(%s,date_trunc('second',%s::timestamptz),%s,%s)
+            ON CONFLICT(symbol,sample_at) DO UPDATE SET event_time=excluded.event_time,price=excluded.price
+            WHERE excluded.event_time>=market_samples.event_time""",
+            [(r.symbol,timestamp(r.last.event_time),timestamp(r.last.event_time),r.last.price) for r in rows])
+    return len(rows)
+def news(c,batch):
+    return news_rows(c,batch.where("outcome='CANONICAL'").collect())
+def news_rows(c,rows):
+    cols=('article_id','symbol','headline','publisher','url','published_at','fetched_at','available_at','sentiment','positive','negative','neutral','score','model','dedup_status')
+    vals=[]
+    for r in rows:
+        d=r.asDict(); d.update(available_at=now(),dedup_status='CANONICAL'); vals.append(tup(d,cols))
+    # Preserve original availability time when rebuilding this projection.
+    if vals:
+        updates=','.join(k+'=excluded.'+k for k in cols if k not in ('article_id','symbol','available_at'))
+        with c.cursor() as cur:
+            cur.executemany('INSERT INTO news ('+','.join(cols)+') VALUES ('+','.join(['%s']*len(cols))+') ON CONFLICT(article_id,symbol) DO UPDATE SET '+updates,vals)
+    # Fresh preliminary informational alert, not a trading recommendation.
+    with c.cursor() as cur:
+        cur.executemany("""INSERT INTO alerts(article_id,symbol,created_at,score,price,price_time,status)
+            SELECT %s,%s,now(),%s,m.price,m.event_time,'PRELIMINARY' FROM (SELECT 1) x
+            LEFT JOIN latest_market m ON m.symbol=%s AND m.event_time>=now()-interval '3 minutes'
+            ON CONFLICT(article_id,symbol) DO NOTHING""",
+            [(r.article_id,r.symbol,r.score,r.symbol) for r in rows if not r.historical and abs(r.score)>=.6 and (now()-timestamp(r.published_at)).total_seconds()<=600])
+    return len(rows)
+STOCK=('symbol','window_start','window_end','open','high','low','close','tick_count','volume','volatility')
+JOIN=STOCK+('news_count','avg_sentiment','positive_count','negative_count','neutral_count','price_change_pct')
+def gold(c,batch,joined):
+    rows=batch.where("symbol <> '__CLOCK__'").collect(); cols=JOIN if joined else STOCK
+    bulk(c,'gold_join' if joined else 'gold_stock',cols,[tup(r,cols) for r in rows],('symbol','window_start'))
+    return len(rows)
+def combined(s):
+    """Three append-only sources, one Spark collection, idempotent SQL upserts.
+    New checkpoint intentionally replays existing news/Gold snapshots.
+    Stock serving retains its old checkpoint because its counters are additive.
+    """
+    name='serving_news_gold_v2'; qid=lineage(name)
+    sources=[]
+    for kind,path,condition in (
+        ('news',DATA/'silver'/'news',"outcome='CANONICAL'"),
+        ('gold_stock',DATA/'gold'/'stock',"symbol <> '__CLOCK__'"),
+        ('gold_join',DATA/'gold'/'joined',"symbol <> '__CLOCK__'")):
+        d=s.readStream.format('delta').option('maxFilesPerTrigger',32).table(table_name(path)).where(condition)
+        sources.append(d.withColumn('_kind',F.lit(kind)))
+    union=sources[0].unionByName(sources[1],allowMissingColumns=True).unionByName(sources[2],allowMissingColumns=True)
+    def process(batch,bid):
+        started=now(); perf=time.perf_counter()
+        try:
+            rows=batch.collect()
+            groups={k:[] for k in ('news','gold_stock','gold_join')}
+            for row in rows: groups[row['_kind']].append(row)
+            with connect() as c:
+                lock=c.execute('INSERT INTO serving_commits(query_id,batch_id) VALUES(%s,%s) ON CONFLICT DO NOTHING',(qid,bid))
+                if not lock.rowcount: return
+                news_rows(c,groups['news'])
+                for k,cols in (('gold_stock',STOCK),('gold_join',JOIN)):
+                    bulk(c,k,cols,[tup(r,cols) for r in groups[k]],('symbol','window_start'))
+            for kind,items in groups.items():
+                record('serving_'+kind,qid,bid,started,perf,output_count=len(items),combined_projection=True)
+        except Exception as exc:
+            record(name,qid,bid,started,perf,status='FAILED',error=type(exc).__name__)
+            raise
+    return (union.writeStream.queryName(name).foreachBatch(process).outputMode('append')
+        .option('checkpointLocation',str(DATA/'checkpoints'/name))
+        .trigger(processingTime=os.getenv('NEWS_GOLD_SERVING_TRIGGER','3')+' seconds').start())
+
+def all_queries(s):
+    return [start(s,'serving_stock',DATA/'silver'/'stock',stock),combined(s)]
+
+
+============================================================
+fintel_v6/silver/__init__.py
+============================================================
+
+
+============================================================
+fintel_v6/silver/databricks_adapter.py
+============================================================
+
+import os
+import time
+ 
+# Configure the streaming worker independently of the notebook
+ 
+os.environ["LIVE_TICK"] = "true"
+os.environ["FINTEL_CATALOG"] = "fintel"
+ 
+os.environ["FINTEL_V6_DATA"] = (
+    "/Volumes/fintel/metadata/checkpoints/fintel_v6"
+)
+ 
+os.environ["FINTEL_SPOOL_DIR"] = "/tmp/fintel-spool"
+ 
+MODEL_CACHE = "/Volumes/fintel/metadata/models/huggingface"
+ 
+os.environ["HF_HOME"] = MODEL_CACHE
+os.environ["HF_HUB_CACHE"] = MODEL_CACHE
+os.environ["SENTENCE_TRANSFORMERS_HOME"] = MODEL_CACHE
+ 
+os.environ["NLP_CPU_THREADS"] = "4"
+os.environ["NLP_MAX_TOKENS"] = "128"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ["FINBERT_PANDAS_UDF"] = "false"
+ 
+os.environ["SEMANTIC_DEDUP_ENABLED"] = "true"
+os.environ["SEMANTIC_AUTO_DISABLE"] = "false"
+os.environ["SEMANTIC_THRESHOLD"] = "0.90"
+ 
+# Maintain processing state within the streaming worker
+ 
+_processor = None
+_registry_cache = None
+_registry_loaded_at = 0
+ 
+ 
+def process_batch(batch_df, batch_id):
+ 
+    global _processor
+    global _registry_cache
+    global _registry_loaded_at
+ 
+    # Use the Spark session belonging to the micro-batch
+ 
+    session = batch_df.sparkSession
+ 
+    from fintel_v6.silver import news
+ 
+    # Retrieve and cache actual Delta registry records
+ 
+    def registry_query(statement, args=()):
+ 
+        global _registry_cache
+        global _registry_loaded_at
+ 
+        normalized = " ".join(statement.lower().split())
+ 
+        if normalized == (
+            "select symbol,aliases from securities where listed"
+        ):
+ 
+            if (
+                _registry_cache is None
+                or time.monotonic() - _registry_loaded_at > 60
+            ):
+ 
+                _registry_cache = [
+                    row.asDict()
+                    for row in session.table(
+                        "fintel.metadata.securities"
+                    )
+                    .where("listed = true")
+                    .select("symbol", "aliases")
+                    .collect()
+                ]
+ 
+                _registry_loaded_at = time.monotonic()
+ 
+            return _registry_cache
+ 
+        raise RuntimeError(
+            "Unsupported database query in demo mode: "
+            + statement
+        )
+ 
+    news.query = registry_query
+ 
+    # Initialize existing Silver processing logic once
+    # per streaming worker and reuse its NLP models.
+ 
+    if _processor is None:
+ 
+        _processor = news.prepare(
+            session,
+            benchmark=True
+        )
+ 
+    # Execute the original Silver processing function
+ 
+    _processor(batch_df, batch_id)
+
+
+============================================================
+fintel_v6/silver/index.py
+============================================================
+"""Exact search for small sets, HNSW for larger recent company-specific sets."""
+import logging,os,re,time
+from collections import defaultdict
+from datetime import timedelta
+import numpy as np
+from ..common.settings import DATA,flag,now
+LOG=logging.getLogger(__name__)
+def financial_signature(text):
+    # Conservative guard against reusing sentiment for changed numeric facts or negation.
+    return (tuple(sorted(re.findall(r'\d+(?:[.,]\d+)*%?',text.lower()))),
+            bool(re.search(r'\b(not|no|never|denies|denied|cancelled|canceled|rejects|cuts|falls|declines)\b',text,re.I)))
+class SemanticIndex:
+    def __init__(self):
+        self.disabled=DATA/'semantic-disabled.txt'
+        self.enabled=flag('SEMANTIC_DEDUP_ENABLED',flag('SEMANTIC_ENABLED',True)) and (not flag('SEMANTIC_AUTO_DISABLE',True) or not self.disabled.exists())
+        self.rows=defaultdict(list); self.indices={}; self.model=None
+        self.limit=int(os.getenv('SEMANTIC_MAX_VECTORS','50000'))
+        self.hours=int(os.getenv('SEMANTIC_HOURS','48'))
+        self.threshold=float(os.getenv('SEMANTIC_THRESHOLD','.90'))
+        self.budget=float(os.getenv('SEMANTIC_BUDGET_MS','350'))
+    def disable(self,reason):
+        if self.enabled:
+            self.enabled=False
+            if flag('SEMANTIC_AUTO_DISABLE',True): self.disabled.write_text(str(reason))
+            LOG.warning('SEMANTIC PRUNED: %s; exact dedup and FinBERT remain active',reason)
+    def warm(self):
+        if not self.enabled: return
+        try:
+            import torch,faiss
+            from sentence_transformers import SentenceTransformer
+            torch.set_num_threads(int(os.getenv('NLP_CPU_THREADS','2')))
+            faiss.omp_set_num_threads(1)
+            self.model=SentenceTransformer(os.getenv('MINILM_PATH','sentence-transformers/all-MiniLM-L6-v2'),device='cpu')
+            self.model.encode(['Financial market warmup'],normalize_embeddings=True,show_progress_bar=False)
+        except Exception as exc:
+            self.disable('MiniLM/FAISS initialization: '+type(exc).__name__)
+    def embed(self,texts):
+        if not self.enabled: return None
+        return np.asarray(self.model.encode(texts,batch_size=8,normalize_embeddings=True,show_progress_bar=False),dtype='float32')
+    def rebuild(self,symbol):
+        rows=self.rows[symbol]
+        self.indices.pop(symbol,None)
+        if not rows: return
+        mat=np.asarray([r['embedding'] for r in rows],dtype='float32')
+        if len(rows)>=256:
+            import faiss
+            ix=faiss.IndexHNSWFlat(mat.shape[1],16,faiss.METRIC_INNER_PRODUCT)
+            ix.hnsw.efConstruction=80; ix.hnsw.efSearch=48
+            ix.add(mat); self.indices[symbol]=ix
+        else: self.indices[symbol]=mat
+    def add(self,row):
+        if not self.enabled or row.get('embedding') is None: return
+        sym=row['symbol']; rows=self.rows[sym]
+        rows.append(row)
+        # Incremental index updates rather than rebuilding on every article.
+        ix=self.indices.get(sym)
+        vector=np.asarray([row['embedding']],dtype='float32')
+        if len(rows)==256 or ix is None: self.rebuild(sym)
+        elif isinstance(ix,np.ndarray): self.indices[sym]=np.concatenate((ix,vector),axis=0)
+        else: ix.add(vector)
+    def prune(self):
+        cutoff=now()-timedelta(hours=self.hours)
+        for symbol in list(self.rows):
+            old=self.rows[symbol]; fresh=[r for r in old if r['published_at']>=cutoff]
+            if len(old)!=len(fresh): self.rows[symbol]=fresh; self.rebuild(symbol)
+        total=sum(len(v) for v in self.rows.values())
+        if total>self.limit:
+            # Explicit bounded recent-event index; older archive remains on Delta.
+            oldest=sorted((r['published_at'],s,r['article_id']) for s,rs in self.rows.items() for r in rs)[:total-self.limit]
+            remove=defaultdict(set)
+            for _,s,a in oldest: remove[s].add(a)
+            for s,ids in remove.items():
+                self.rows[s]=[r for r in self.rows[s] if r['article_id'] not in ids]; self.rebuild(s)
+    def match(self,symbol,vec,text,published):
+        rows=self.rows.get(symbol,[]); ix=self.indices.get(symbol)
+        if ix is None or not rows: return None,0.
+        if isinstance(ix,np.ndarray):
+            ids=np.argsort(ix@vec)[-20:][::-1]
+        else:
+            _,indices=ix.search(np.asarray([vec],dtype='float32'),min(20,len(rows)))
+            ids=indices[0]
+        signature=financial_signature(text)
+        for i in ids:
+            if i<0: continue
+            r=rows[int(i)]
+            if abs((published-r['published_at']).total_seconds())>self.hours*3600: continue
+            score=float(np.asarray(r['embedding'],dtype='float32')@vec)
+            if score>=self.threshold and financial_signature(r['text'])==signature:
+                return r,score
+        return None,0.
+
+
+============================================================
+fintel_v6/silver/models.py
+============================================================
+import os
+import pandas as pd
+from pyspark.sql.functions import pandas_udf
+from pyspark.sql.types import StructType,StructField,StringType,DoubleType
+_FIN=None
+def finbert(texts):
+    global _FIN
+    import torch
+    from transformers import AutoTokenizer,AutoModelForSequenceClassification
+    if _FIN is None:
+        torch.set_num_threads(int(os.getenv('NLP_CPU_THREADS','2')))
+        path=os.getenv('FINBERT_PATH','ProsusAI/finbert')
+        tokenizer=AutoTokenizer.from_pretrained(path)
+        model=AutoModelForSequenceClassification.from_pretrained(path).eval()
+        labels={int(k):v.lower() for k,v in model.config.id2label.items()}
+        if set(labels.values())!={'positive','negative','neutral'}:
+            raise ValueError('FinBERT checkpoint must have positive/negative/neutral classification labels')
+        _FIN=(tokenizer,model,labels)
+    tokenizer,model,labels=_FIN
+    out=[]
+    with torch.inference_mode():
+        for i in range(0,len(texts),8):
+            tokens=tokenizer(texts[i:i+8],padding=True,truncation=True,max_length=int(os.getenv('NLP_MAX_TOKENS','128')),return_tensors='pt')
+            for row in model(**tokens).logits.softmax(-1).cpu().numpy():
+                d={labels[j]:float(v) for j,v in enumerate(row)}
+                out.append(dict(sentiment=max(d,key=d.get),positive=d['positive'],negative=d['negative'],neutral=d['neutral'],score=d['positive']-d['negative']))
+    return out
+SENTIMENT=StructType([StructField('sentiment',StringType())]+[StructField(k,DoubleType()) for k in ('positive','negative','neutral','score')])
+@pandas_udf(SENTIMENT)
+def classify(texts: pd.Series) -> pd.DataFrame:
+    return pd.DataFrame(finbert(texts.tolist()),columns=['sentiment','positive','negative','neutral','score'])
+
+
+============================================================
+fintel_v6/silver/news.py
+============================================================
+from ..common.settings import table_name
+"""One typed Delta ledger per news stream, preserving all processing outcomes."""
+import json,logging,os,re,time,hashlib
+from datetime import datetime,timedelta,timezone
+from pyspark.sql import functions as F,types as T
+from ..common.settings import DATA,MODE,now,parse_time,flag,SILVER_LIMIT_MS
+from ..common.spark import ensure,lineage
+from ..common.news import clean,source_policy,relevant
+from ..common.db import query
+from ..audit.log import record
+from .index import SemanticIndex
+from .models import classify,finbert
+LOG=logging.getLogger(__name__)
+SCHEMA=T.StructType(
+    [T.StructField(k,T.StringType()) for k in ('topic','article_id','symbol','headline','text','publisher','url','outcome','canonical_id','content_hash','sentiment','model','reason','query_id')]
+    +[T.StructField('partition',T.IntegerType()),T.StructField('offset',T.LongType()),T.StructField('batch_id',T.LongType())]
+    +[T.StructField(k,T.TimestampType()) for k in ('published_at','fetched_at','silver_processed_at')]
+    +[T.StructField(k,T.DoubleType()) for k in ('positive','negative','neutral','score','similarity')]
+    +[T.StructField('embedding',T.ArrayType(T.FloatType())),T.StructField('control',T.BooleanType()),T.StructField('historical',T.BooleanType())])
+def aware(t):
+    return t.astimezone(timezone.utc)
+def prepare(s, benchmark=False):
+    path=DATA/'silver'/'news'; ensure(s,path,SCHEMA)
+    ix=SemanticIndex(); ix.warm(); exact={}; qid=lineage('silver_news')
+    cutoff=now()-timedelta(hours=ix.hours)
+    def remember(r):
+        if r['outcome']!='CANONICAL': return
+        r=dict(r); r['published_at']=aware(r['published_at'])
+        exact[(r['symbol'],r['content_hash'])]=r
+        ix.add(r)
+    history=(s.read.format('delta').table(table_name(path)).where((F.col('outcome')=='CANONICAL')&(F.col('published_at')>=F.lit(cutoff)))
+             .orderBy(F.desc('published_at')).limit(ix.limit).collect())
+    for r in reversed(history): remember(r.asDict())
+    # Recover the committed high-water batch from the authoritative Delta ledger once.
+    # One writer per checkpoint; txnAppId/txnVersion still protects Delta writes.
+    committed=s.read.format('delta').table(table_name(path)).where(F.col('query_id')==qid).agg(F.max('batch_id').alias('max_batch')).first().max_batch
+    last_committed=-1 if committed is None else int(committed)
+    aliases={}; last_alias=0; last_prune=0
+    if flag('FINBERT_PANDAS_UDF',False):
+        # Warm an executor Python worker; runtime worker reuse is best-effort.
+        s.createDataFrame([('Financial market warmup',)],['text']).coalesce(1).select(classify('text')).collect()
+    else: finbert(['Financial market warmup'])
+    def process(batch,bid):
+        nonlocal aliases,last_alias,last_prune,last_committed
+        started=now(); perf=time.perf_counter(); counts=dict(exact_duplicates=0,semantic_duplicates=0,rejected_count=0)
+        result=[]; candidates=[]; pending_hash={}; minilm_ms=0.; search_ms=0.; finbert_ms=0.
+        try:
+            if bid<=last_committed:
+                record('silver_news',qid,bid,started,perf,status='REPLAY_COMMITTED')
+                return
+            if time.monotonic()-last_alias>60 or not aliases:
+                aliases={r['symbol']:r['aliases'] for r in query('SELECT symbol,aliases FROM securities WHERE listed')}
+                last_alias=time.monotonic()
+            if flag('SEMANTIC_AUTO_DISABLE',True) and ix.disabled.exists(): ix.enabled=False
+            if time.monotonic()-last_prune>300:
+                if ix.enabled: ix.prune()
+                cutoff=now()-timedelta(hours=ix.hours)
+                for k in list(exact):
+                    if exact[k]['published_at']<cutoff: del exact[k]
+                last_prune=time.monotonic()
+            collect_started=time.perf_counter()
+            rows=batch.select('topic','partition','offset','raw_payload').collect()
+            collect_ms=(time.perf_counter()-collect_started)*1000
+            validation_started=time.perf_counter()
+            for raw in rows:
+                r=dict(topic=raw.topic,partition=raw.partition,offset=raw.offset,query_id=qid,batch_id=bid,control=False,historical=False)
+                try:
+                    d=json.loads(raw.raw_payload)
+                    r.update(article_id=d.get('article_id'),symbol=d.get('symbol'),headline=clean(d.get('headline')),publisher=d.get('publisher'),url=d.get('url'))
+                    r['published_at']=parse_time(d['published_at']); r['fetched_at']=parse_time(d['fetched_at'])
+                    if d.get('control'):
+                        r.update(control=True,outcome='CLOCK'); result.append(r); continue
+                    if not r['article_id'] or not r['headline'] or not r['url']: raise ValueError('missing article fields')
+                    if r['published_at']>r['fetched_at']+timedelta(minutes=1): raise ValueError('future publication')
+                    if source_policy(d.get('publisher_url',''),r['url'],r['publisher'] or '')!='trusted': raise ValueError('blocked or unverified publisher')
+                    r['text']=(r['headline']+' '+clean(d.get('raw_text'))).strip()
+                    if not relevant(r['text'],aliases.get(r['symbol'],[])): raise ValueError('company relevance unverified')
+                    r['historical']=(r['fetched_at']-r['published_at']).total_seconds()>600
+                    r['content_hash']=hashlib.sha256(r['text'].casefold().encode()).hexdigest()
+                    key=(r['symbol'],r['content_hash'])
+                    old=exact.get(key) or pending_hash.get(key)
+                    if old:
+                        r.update(outcome='EXACT_DUPLICATE',canonical_id=old.get('canonical_id') or old['article_id'],similarity=1.)
+                        counts['exact_duplicates']+=1; result.append(r); continue
+                    pending_hash[key]=r; candidates.append(r)
+                except (ValueError,KeyError,TypeError,AttributeError) as exc:
+                    r.update(outcome='REJECTED',reason=str(exc)[:250]); counts['rejected_count']+=1; result.append(r)
+            validation_ms=(time.perf_counter()-validation_started)*1000
+            vectors=None
+            if ix.enabled and candidates:
+                try:
+                    t=time.perf_counter(); vectors=ix.embed([r['text'] for r in candidates]); minilm_ms=(time.perf_counter()-t)*1000
+                    if flag('SEMANTIC_AUTO_DISABLE',True) and minilm_ms>ix.budget:
+                        ix.disable('MiniLM exceeded semantic budget %.1fms'%minilm_ms)
+                        vectors=None
+                except Exception as exc:
+                    ix.disable('embedding error '+type(exc).__name__)
+            unique=[]; provisional=[]
+            for i,r in enumerate(candidates):
+                old=None; score=0.
+                if ix.enabled and vectors is not None:
+                    t=time.perf_counter()
+                    old,score=ix.match(r['symbol'],vectors[i],r['text'],r['published_at'])
+                    # Same-batch candidates, not committed to the persistent index yet.
+                    if old is None:
+                        from .index import financial_signature
+                        for earlier in provisional:
+                            if earlier['symbol']!=r['symbol'] or financial_signature(earlier['text'])!=financial_signature(r['text']): continue
+                            import numpy as np
+                            sim=float(np.asarray(earlier['embedding'],dtype='float32')@vectors[i])
+                            if sim>=ix.threshold and abs((r['published_at']-earlier['published_at']).total_seconds())<=ix.hours*3600:
+                                old=earlier; score=sim; break
+                    search_ms+=(time.perf_counter()-t)*1000
+                    if flag('SEMANTIC_AUTO_DISABLE',True) and minilm_ms+search_ms>ix.budget:
+                        ix.disable('semantic budget exceeded'); old=None
+                    else: r['embedding']=vectors[i].tolist()
+                if old:
+                    r.update(outcome='SEMANTIC_DUPLICATE',canonical_id=old['article_id'],similarity=score); counts['semantic_duplicates']+=1
+                    result.append(r)
+                else:
+                    r.update(outcome='CANONICAL',canonical_id=r['article_id'],model=os.getenv('FINBERT_PATH','ProsusAI/finbert'))
+                    unique.append(r)
+                    if r.get('embedding') is not None: provisional.append(r)
+            # Resolve exact duplicates of a candidate which itself became a semantic duplicate.
+            redirects={r['article_id']:r['canonical_id'] for r in result if r['outcome']=='SEMANTIC_DUPLICATE'}
+            for r in result:
+                if r['outcome']=='EXACT_DUPLICATE': r['canonical_id']=redirects.get(r['canonical_id'],r['canonical_id'])
+            if unique:
+                t=time.perf_counter()
+                texts=[r['text'] for r in unique]
+                if flag('FINBERT_PANDAS_UDF',False):
+                    scores=s.createDataFrame(list(enumerate(texts)),['i','text']).coalesce(1).select('i',classify('text').alias('p')).collect()
+                    predictions={x.i:x.p.asDict() for x in scores}
+                else: predictions=dict(enumerate(finbert(texts)))
+                for i,r in enumerate(unique): r.update(predictions[i])
+                finbert_ms=(time.perf_counter()-t)*1000
+                result.extend(unique)
+            finished=now()
+            for r in result: r['silver_processed_at']=finished
+            dataframe_ms=0.
+            delta_write_ms=0.
+            if result:
+                dataframe_started=time.perf_counter()
+                output_df=s.createDataFrame(result,SCHEMA)
+                dataframe_ms=(time.perf_counter()-dataframe_started)*1000
+                write_started=time.perf_counter()
+                (output_df.write.format('delta').mode('append')
+                    .option('txnAppId',qid).option('txnVersion',bid).saveAsTable(table_name(path)))
+                delta_write_ms=(time.perf_counter()-write_started)*1000
+                last_committed=bid
+            for r in unique: remember(r)
+            elapsed=(time.perf_counter()-perf)*1000
+            if flag('SEMANTIC_AUTO_DISABLE',True) and any(not r.get('control') for r in result) and elapsed>=SILVER_LIMIT_MS: ix.disable('full Silver batch exceeded 2000ms: %.1fms'%elapsed)
+            record('silver_news',qid,bid,started,perf,input_count=len(rows),output_count=len(result),canonical=len(unique),
+                minilm_ms=round(minilm_ms,1),cosine_ms=round(search_ms,1),finbert_ms=round(finbert_ms,1),
+                collect_ms=round(collect_ms,2),
+                validation_ms=round(validation_ms,2),
+                dataframe_ms=round(dataframe_ms,2),
+                delta_write_ms=round(delta_write_ms,2),
+                semantic_enabled=ix.enabled,spec_limit_ms=SILVER_LIMIT_MS,within_spec=elapsed<SILVER_LIMIT_MS,**counts)
+        except Exception as exc:
+            record('silver_news',qid,bid,started,perf,status='FAILED',error=type(exc).__name__)
+            raise
+    def launch():
+        return (s.readStream.format('delta') .option('maxFilesPerTrigger',int(os.getenv('NEWS_MAX_FILES','2'))).table(table_name(DATA/'bronze'/'news'))
+            .writeStream.queryName('silver_news').foreachBatch(process).outputMode('append')
+            .option('checkpointLocation',str(DATA/'checkpoints'/'silver_news'))
+            .trigger(processingTime=os.getenv('TRIGGER_SECONDS','1')+' seconds').start())
+    return process if benchmark else launch
+
+def start(s):
+    return prepare(s)()
+
+
+============================================================
+fintel_v6/silver/stock.py
+============================================================
+from ..common.settings import table_name
+from pyspark.sql import functions as F
+from ..common.settings import DATA,MODE
+from ..common.spark import delta_sink,ensure
+SCHEMA='kind string,symbol string,event_id string,price double,volume double,volume_kind string,event_time string,fetched_at string,source string,timestamp_quality string,mode string,control boolean,snapshot boolean'
+def build(raw):
+    d=raw.withColumn('d',F.from_json('raw_payload',SCHEMA)).select('topic','partition','offset','bronze_ingested_at','raw_payload','d.*')
+    d=d.withColumn('event_time',F.to_timestamp('event_time')).withColumn('fetched_at',F.to_timestamp('fetched_at'))
+    valid=(F.col('event_id').isNotNull() & F.col('symbol').isNotNull() & F.col('event_time').isNotNull() &
+        F.col('fetched_at').isNotNull() & ((F.col('control')==True) | ((F.col('mode')==MODE)&(F.col('price')>0)&~F.isnan('price')&(F.col('price')<float('inf')))))
+    return d.withColumn('valid',F.coalesce(valid,F.lit(False)))
+def start(s):
+    d=build(s.readStream.format('delta').table(table_name(DATA/'bronze'/'stock')))
+    good=(d.where('valid').withWatermark('event_time','10 minutes').dropDuplicatesWithinWatermark(['event_id'])
+          .drop('raw_payload','valid').withColumn('silver_processed_at',F.current_timestamp()))
+    bad=d.where('NOT valid')
+    gp=DATA/'silver'/'stock'; bp=DATA/'silver'/'stock_rejected'
+    ensure(s,gp,good.schema); ensure(s,bp,bad.schema)
+    return [delta_sink(good,'silver_stock',gp),delta_sink(bad,'silver_stock_rejected',bp,'30 seconds')]
+
+
+============================================================
+fintel_v6/supervisor.py
+============================================================
+"""Foreground supervisor; starts all services using the active single venv."""
+import os,sys,time,signal,uuid,subprocess,threading,logging
+from .common.settings import ROOT,DATA,MODE,now,log_setup,flag
+from .common.db import execute
+from .audit.log import loop,drain
+LOG=logging.getLogger(__name__)
+def main():
+    log_setup(); stop=threading.Event()
+    for sig in (signal.SIGINT,signal.SIGTERM)+((signal.SIGBREAK,) if hasattr(signal,'SIGBREAK') else ()): signal.signal(sig,lambda *_:stop.set())
+    os.environ.setdefault('FINTEL_RUN_ID',uuid.uuid4().hex)
+    run=os.environ['FINTEL_RUN_ID']
+    subprocess.run([sys.executable,'-m','fintel_v6.common.infra'],cwd=ROOT,check=True)
+    execute('INSERT INTO pipeline_runs VALUES(%s,%s,%s,NULL,%s)',(run,MODE,now(),'RUNNING'))
+    specs={'engine':['-m','fintel_v6.engine'],
+           'news':['-m','fintel_v6.common.producer','news'],
+           'stock':['-m','fintel_v6.common.producer','stock']}
+    preview_only=flag('V6_PREVIEW_ONLY')
+    replay_only=flag('V6_REPLAY_ONLY')
+    if preview_only and replay_only: raise ValueError('Choose only one diagnostic profile')
+    if preview_only:
+        specs.pop('engine')
+        LOG.warning('PREVIEW ONLY: Spark ETL is not running; Kafka events are retained')
+    if replay_only:
+        specs.pop('stock'); specs.pop('news')
+        LOG.warning('REPLAY ONLY: consume retained Kafka/Delta backlog; no new producer events')
+    failed=False
+    if os.getenv('V6_SKIP_DASHBOARD','false').lower()!='true':
+        specs['dashboard']=['-m','streamlit','run','fintel_v6/dashboard.py','--server.address','127.0.0.1','--server.port',os.getenv('STREAMLIT_PORT','8501'),'--server.headless','true']
+    processes={}; retries={}; audit=threading.Thread(target=loop,args=(stop,),daemon=True); audit.start()
+    def launch(name):
+        kw={}
+        if os.name=='nt': kw['creationflags']=subprocess.CREATE_NEW_PROCESS_GROUP
+        else: kw['start_new_session']=True # Ctrl+C goes only to supervisor
+        p=subprocess.Popen([sys.executable,*specs[name]],cwd=ROOT,**kw)
+        processes[name]=p; LOG.info('START %s pid=%d',name,p.pid)
+    def terminate(p):
+        if p.poll() is not None:return
+        try:
+            if os.name=='nt': p.send_signal(signal.CTRL_BREAK_EVENT)
+            else: p.terminate()
+        except OSError: p.terminate()
+    try:
+        for name in specs: launch(name)
+        while not stop.wait(1):
+            for name,p in list(processes.items()):
+                if p.poll() is not None:
+                    if name=='engine':
+                        LOG.error('ENGINE EXIT %s; stopping pipeline instead of restart loop',p.returncode)
+                        failed=True; stop.set(); break
+                    retry=retries.setdefault(name,time.monotonic()+5)
+                    if time.monotonic()>=retry:
+                        LOG.warning('RESTART %s previous exit=%s',name,p.returncode)
+                        launch(name); retries.pop(name,None)
+    finally:
+        for name in ('news','stock','engine','dashboard'):
+            p=processes.get(name)
+            if not p: continue
+            terminate(p)
+            try: p.wait(timeout=60 if name=='engine' else 20)
+            except subprocess.TimeoutExpired:
+                LOG.warning('Graceful stop timed out: %s',name)
+                if os.name=='nt': p.kill()
+                else:
+                    try: os.killpg(p.pid,signal.SIGKILL)
+                    except ProcessLookupError: pass
+                p.wait()
+        audit.join(timeout=5)
+        try:
+            while drain(): pass
+            execute('UPDATE pipeline_runs SET completed_at=now(),status=%s WHERE run_id=%s',('FAILED' if failed else 'STOPPED',run))
+        except Exception: LOG.exception('Final audit sync failed; spool retained')
+    if failed: raise SystemExit(1)
+if __name__=='__main__': main()
+
+
+============================================================
+fintel_v6/verify.py
+============================================================
+"""Read-only end-to-end acceptance report. No manufactured success or data reset."""
+from .common.db import query
+from .common.settings import now,MODE
+import sys
+
+def main():
+    runs=query("SELECT run_id,status,started_at,completed_at FROM pipeline_runs ORDER BY started_at DESC LIMIT 1")
+    if not runs:
+        print("NO RUN"); return 1
+    r=runs[0]; run=r['run_id']; print('RUN',run,MODE,r['status'],r['started_at'])
+    stages=query("""SELECT stage,count(*) AS batches,coalesce(sum(input_count),0) AS inputs,
+        coalesce(sum(output_count),0) AS outputs,round(avg(duration_ms)::numeric,1) AS mean_ms,
+        round(percentile_cont(.95) WITHIN GROUP (ORDER BY duration_ms)::numeric,1) AS p95_ms,
+        round(max(duration_ms)::numeric,1) AS max_ms,count(*) FILTER(WHERE duration_ms>=2000) AS over_2s
+        FROM batch_audit WHERE run_id=%s AND status='SUCCESS' GROUP BY stage ORDER BY stage""",(run,))
+    for s in stages: print(dict(s))
+    print('=== PERSISTED OUTPUT ===')
+    for table in ('preview_market_samples','preview_news','latest_market','market_bars','news','gold_stock','gold_join','alerts'):
+        print(table,query('SELECT count(*) AS total FROM '+table)[0]['total'])
+    freshness=query("""SELECT count(*) FILTER(WHERE event_time>=now()-interval '30 seconds') AS fresh,
+        max(event_time) AS latest FROM latest_market""")[0]
+    print('PROCESSED FRESHNESS',freshness)
+    print('NIFTY 50',query("""SELECT count(*) AS expected,
+        count(*) FILTER(WHERE m.event_time>=now()-interval '30 seconds') AS processed_fresh,
+        count(*) FILTER(WHERE p.event_time>=now()-interval '30 seconds') AS producer_fresh
+        FROM securities s LEFT JOIN latest_market m USING(symbol)
+        LEFT JOIN LATERAL(SELECT event_time FROM preview_market_samples WHERE symbol=s.symbol ORDER BY sample_at DESC LIMIT 1)p ON true
+        WHERE s.nifty50 AND s.listed""")[0])
+    print('NEWS SENTIMENT',query("""SELECT sentiment,count(*) AS total,count(*) FILTER(WHERE url IS NOT NULL AND url<>'') AS with_links
+        FROM news GROUP BY sentiment ORDER BY sentiment"""))
+    print('GOLD FRESHNESS',query("""SELECT (SELECT max(window_end) FROM gold_stock) AS stock_latest,
+        (SELECT max(window_end) FROM gold_join) AS join_latest""")[0])
+    # Evaluate nonempty Silver trigger batches only; no-input microbatches are not evidence of SLA.
+    silver=query("""SELECT stage,count(*) AS n,round(percentile_cont(.95) WITHIN GROUP(ORDER BY duration_ms)::numeric,1) AS p95_ms,
+        count(*) FILTER(WHERE duration_ms>=2000) AS violations FROM batch_audit
+        WHERE run_id=%s AND status='SUCCESS' AND input_count>0 AND stage IN ('silver_stock','silver_news_trigger')
+        GROUP BY stage""",(run,))
+    for s in silver: print('SILVER SLA',dict(s))
+    passed=len(silver)==2 and all(x['violations']==0 and x['n']>=10 for x in silver)
+    print('SILVER SLA:', 'PASS (observed batches)' if passed else 'NOT ESTABLISHED / FAIL')
+    print('Note: search-to-browser latency and matched late-news windows require controlled end-to-end tests.')
+    return 0 if passed else 1
+if __name__=='__main__': sys.exit(main())
